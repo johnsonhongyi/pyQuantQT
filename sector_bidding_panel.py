@@ -1,0 +1,2393 @@
+# -*- coding: utf-8 -*-
+"""
+Sector Bidding Panel v3 - 竞价及尾盘板块联动监控面板
+优化：紧凑布局、表格排序、TDX/可视化器联动、窗口位置持久化
+"""
+import logging
+from datetime import datetime
+from typing import Any, List, Optional
+
+from PyQt6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QCheckBox,
+    QDoubleSpinBox, QSplitter, QListWidget, QListWidgetItem,
+    QTableWidget, QTableWidgetItem, QHeaderView, QMenu,
+    QGroupBox, QToolBar, QSizePolicy, QPushButton, QFrame,
+    QStyledItemDelegate, QStyleOptionViewItem, QDialog, QLineEdit,
+    QMessageBox, QFileDialog
+)
+from PyQt6.QtCore import Qt, QTimer, QSize, QPoint, QRect, QThread, pyqtSignal, QObject, QByteArray
+from PyQt6.QtGui import QColor, QFont, QAction, QPen, QPainter
+import pyqtgraph as pg
+
+from tk_gui_modules.window_mixin import WindowMixin
+try:
+    from bidding_momentum_detector import BiddingMomentumDetector
+    from JohnsonUtil import commonTips as cct
+except ImportError:
+    from stock_standalone.bidding_momentum_detector import BiddingMomentumDetector
+    from stock_standalone.JohnsonUtil import commonTips as cct
+# [REMOVED] DataHubService Imports
+import time
+import re
+import os
+import json
+import traceback
+
+from tk_gui_modules.gui_config import WINDOW_CONFIG_FILE
+
+logger = logging.getLogger(__name__)
+
+SETTINGS_SECTION = "sector_bidding_panel_persistence"
+
+
+def _ascii_kline(klines: List[dict], width: int = 24, last_close: float = 0) -> str:
+    """最近 N 根分钟 K 线 → 文字条形迷你图"""
+    if not klines:
+        return "─" * width
+    closes = [float(k.get('close', 0)) for k in klines[-width:]]
+    if not closes:
+        return "─" * width
+    
+    # [NEW] 如果只有 1 根 K 线但有昨收，将昨收作为第一条，形成对比
+    if len(closes) == 1 and last_close > 0:
+        closes = [last_close] + closes
+
+    mn, mx = min(closes), max(closes)
+    if mx == mn:
+        return "─" * len(closes)
+    bars = '▁▂▃▅▇'
+    return ''.join(bars[min(4, int((c - mn) / (mx - mn) * 4.99))] for c in closes)
+
+
+class NumericTableWidgetItem(QTableWidgetItem):
+    """支持数值排序的表格项"""
+    def __lt__(self, other):
+        if not isinstance(other, QTableWidgetItem):
+            return super().__lt__(other)
+        try:
+            # 提取主要数值：处理 "38.5 (↑1.2)" 这种格式，只取前面的 38.5
+            def get_val(item):
+                text = item.text().replace('%', '').replace('+', '').strip()
+                if '(' in text:
+                    text = text.split('(')[0].strip()
+                return float(text)
+            
+            return get_val(self) < get_val(other)
+        except (ValueError, TypeError, IndexError):
+            return super().__lt__(other)
+
+
+class TrendDelegate(QStyledItemDelegate):
+    """自定义委派：在单元格内绘制图形化分时走势和均价线"""
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index):
+        pdata = index.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(pdata, dict) or 'prices' not in pdata:
+            super().paint(painter, option, index)
+            return
+
+        prices = pdata['prices']
+        last_close = pdata.get('last_close', 0)
+        
+        if not prices and last_close <= 0:
+            super().paint(painter, option, index)
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        
+        rect = option.rect
+        margin_h, margin_v = 4, 4
+        draw_rect = rect.adjusted(margin_h, margin_v, -margin_h, -margin_v)
+        
+        display_prices = list(prices)
+        if not display_prices:
+            now_p = pdata.get('now_price', last_close)
+            if now_p > 0:
+                display_prices = [now_p, now_p]
+            else:
+                painter.restore()
+                return
+
+        if len(display_prices) == 1:
+            if last_close > 0:
+                display_prices = [last_close] + display_prices
+            else:
+                display_prices = [display_prices[0], display_prices[0]]
+
+        p_min, p_max = min(display_prices), max(display_prices)
+        if last_close > 0:
+            p_min, p_max = min(p_min, last_close), max(p_max, last_close)
+            
+        rng = p_max - p_min if p_max > p_min else p_max * 0.01
+        if rng == 0: rng = 1.0
+        
+        def to_y(p):
+            # 将价格限制在绘图区内，保留 10% 的上下缓冲
+            val = (p - (p_min - rng*0.1)) / (rng * 1.2)
+            return draw_rect.bottom() - val * draw_rect.height()
+
+        # 1. 绘制昨收基准线 (蓝色虚线)
+        if last_close > 0:
+            y_lc = to_y(last_close)
+            painter.setPen(QPen(QColor(64, 156, 255, 180), 1, Qt.PenStyle.DotLine))
+            painter.drawLine(draw_rect.left(), int(y_lc), draw_rect.right(), int(y_lc))
+
+        # 2. 绘制黄色均价线 (点划线)
+        p_avg = sum(display_prices) / len(display_prices)
+        y_avg = to_y(p_avg)
+        painter.setPen(QPen(QColor(255, 255, 0, 150), 1, Qt.PenStyle.DashDotLine))
+        painter.drawLine(draw_rect.left(), int(y_avg), draw_rect.right(), int(y_avg))
+
+        # 3. 绘制价格走势线 (红/绿)
+        base_ref = (last_close if last_close > 0 else display_prices[0])
+        pen_color = QColor(255, 68, 68) if display_prices[-1] >= base_ref else QColor(68, 255, 68)
+        painter.setPen(QPen(pen_color, 1.8))
+        
+        if len(display_prices) >= 2:
+            step = draw_rect.width() / (len(display_prices) - 1)
+            for i in range(len(display_prices) - 1):
+                x1 = draw_rect.left() + i * step
+                y1 = to_y(display_prices[i])
+                x2 = draw_rect.left() + (i + 1) * step
+                y2 = to_y(display_prices[i+1])
+                painter.drawLine(QPoint(int(x1), int(y1)), QPoint(int(x2), int(y2)))
+        elif len(display_prices) == 1:
+            y = to_y(display_prices[0])
+            painter.drawLine(draw_rect.left(), int(y), draw_rect.right(), int(y))
+            
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        return QSize(85, 30)
+
+
+
+class SBCTestThread(QThread):
+    """SBC 模式验证后台线程，防止 GUI 卡死"""
+    finished_data = pyqtSignal(dict)
+    error_occurred = pyqtSignal(str)
+
+    def __init__(self, code: str, use_live: bool, hdf5_lock=None, extra_lines=None):
+        super().__init__()
+        self.code = code
+        self.use_live = use_live
+        self.hdf5_lock = hdf5_lock
+        self.extra_lines = extra_lines
+
+    def run(self):
+        try:
+            try:
+                import verify_sbc_pattern
+            except ImportError:
+                from stock_standalone import verify_sbc_pattern
+            # 调用验证函数，不开启可视化(同步弹窗)，仅返回计算结果包
+            result = verify_sbc_pattern.verify_with_real_data(
+                self.code, 
+                use_live=self.use_live, 
+                show_viz=False,
+                hdf5_lock=self.hdf5_lock,
+                extra_lines=self.extra_lines
+            )
+            if result and isinstance(result, dict):
+                self.finished_data.emit(result)
+            else:
+                self.error_occurred.emit(f"未能获取 {self.code} 的验证数据或数据格式不正确")
+        except Exception as e:
+            import traceback
+            error_msg = f"SBC 线程执行失败: {str(e)}"
+            logger.error(f"{error_msg}\n{traceback.format_exc()}")
+            self.error_occurred.emit(error_msg)
+
+
+class TimeAxisItem(pg.AxisItem):
+    """自定义时间轴，支持索引到时间的映射，消除非交易时段空隙"""
+    def __init__(self, ts_list, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ts_list = ts_list
+
+    def tickStrings(self, values, scale, spacing):
+        ticks = []
+        for v in values:
+            idx = int(v)
+            if 0 <= idx < len(self.ts_list):
+                ts = self.ts_list[idx]
+                try:
+                    from datetime import datetime
+                    dt = datetime.fromtimestamp(ts)
+                    # 如果跨度超过一天，显示日期；否则仅显示时间
+                    if len(self.ts_list) > 240 or (self.ts_list[-1] - self.ts_list[0] > 86400):
+                        ticks.append(dt.strftime('%m-%d %H:%M'))
+                    else:
+                        ticks.append(dt.strftime('%H:%M'))
+                except Exception:
+                    ticks.append("")
+            else:
+                ticks.append("")
+        return ticks
+
+
+
+class DetailedChartDialog(QDialog, WindowMixin):
+    """双击弹出的详细分时图窗口 (带成交量、多重参考线及全量实时数据)"""
+    def __init__(self, code, name, klines, meta, parent=None):
+        super().__init__(parent)
+        self.code_target = code # 为 WindowMixin 提供唯一标识
+        self.setWindowTitle(f"📊 分时详情: {name} ({code})")
+        
+        # 提取附加信息 (从 meta 或 DataPublisher 获取)
+        pop = meta.get('popularity', 'N/A')
+        emotion = meta.get('emotion', 50.0)
+        topic = meta.get('theme', 'N/A')
+        last_close = meta.get('last_close', 0)
+        
+        # 计算当前涨跌幅
+        curr_price = klines[-1].get('close', 0) if klines else 0
+        pc = 0.0
+        if last_close > 0 and curr_price > 0:
+            pc = (curr_price - last_close) / last_close * 100
+        
+        self.setWindowTitle(f"📊 {name} ({code}) | 涨幅:{pc:+.2f}% | 人气:{pop} | 题材:{topic}")
+        self.resize(1100, 700)
+        lay = QVBoxLayout(self)
+        
+        # 顶部信息栏
+        info_lay = QHBoxLayout()
+        pc_color = '#ff4444' if pc >= 0 else '#44cc44'
+        info_lbl = QLabel(
+            f"<b>{name} ({code})</b> | 涨幅: <font color='{pc_color}'><b>{pc:+.2f}%</b></font> | "
+            f"题材: <font color='#409cff'>{topic}</font> | 实时情绪: <font color='#ff9900'>{emotion:.1f}</font>"
+        )
+        info_lbl.setFont(QFont("Microsoft YaHei", 11))
+        info_lay.addWidget(info_lbl)
+        info_lay.addStretch()
+        lay.addLayout(info_lay)
+        
+        # [NEW] Restore Geometry
+        self._restore_geometry()
+        
+        # [NEW] 补全模拟 K 线逻辑：竞价或刚开盘没有分钟 K 时，至少显示一段平线
+        if not klines:
+            last_c = meta.get('last_close', 0)
+            now_p = meta.get('now_price', last_c) 
+            # 尝试获取基准时间，历史模式下使用 snapshot 时间，实时模式下使用当前时间
+            base_ts = getattr(self.parent(), 'detector', None).baseline_time if self.parent() else time.time()
+            if base_ts <= 0: base_ts = time.time()
+
+            if now_p > 0:
+                # 模拟两个点形成一条直线，使用 Unix 时间戳
+                klines = [
+                    {'time': base_ts - 60, 'close': now_p, 'volume': 0},
+                    {'time': base_ts, 'close': now_p, 'volume': 0}
+                ]
+            elif last_c > 0:
+                klines = [
+                    {'time': base_ts - 60, 'close': last_c, 'volume': 0},
+                    {'time': base_ts, 'close': last_c, 'volume': 0}
+                ]
+            else:
+                return # 彻底没数据
+        
+        # [FIX] 如果只有一个点，模拟成两个点以确保护眼可见的线段
+        if len(klines) == 1:
+            k = klines[0]
+            k_prev = k.copy()
+            # 时间戳减去一分钟，如果是数值则减 60，如果是字符串则保持
+            if isinstance(k_prev.get('time'), (int, float)):
+                k_prev['time'] -= 60
+            klines = [k_prev, k]
+
+        # 提取数据，增强对非数字时间戳的兼容
+        prices = [float(k.get('close', 0)) for k in klines]
+        vols = [float(k.get('volume', 0)) for k in klines]
+        
+        raw_times = []
+        for k in klines:
+            t_val = k.get('time', 0)
+            try:
+                raw_times.append(float(t_val))
+            except (ValueError, TypeError):
+                # 如果依然是字符串格式，尝试 fallback (虽然上面已修复，但此处做二重保险)
+                raw_times.append(time.time())
+        times = list(range(len(prices)))
+        
+        # 使用自定义时间轴 (传入原始时间序列)
+        self.pw = pg.PlotWidget(
+            title=f"分时走势与成交量 (样本数:{len(klines)})",
+            axisItems={'bottom': TimeAxisItem(ts_list=raw_times, orientation='bottom')}
+        )
+        self.pw.setBackground('#0d1b2a')
+        self.pw.showGrid(x=True, y=True, alpha=0.3)
+        lay.addWidget(self.pw)
+        
+        last_close = meta.get('last_close', 0)
+        high_day = meta.get('high_day', 0)
+        low_day = meta.get('low_day', 0)
+        last_high = meta.get('last_high', 0)
+        last_low = meta.get('last_low', 0)
+
+        # 比例与美化优化：Y轴范围
+        y_min = min(prices) if prices else 0
+        y_max = max(prices) if prices else 0
+        if high_day > 0: y_max = max(y_max, high_day)
+        if low_day > 0: y_min = min(y_min, low_day)
+        if last_close > 0:
+            y_min = min(y_min, last_close)
+            y_max = max(y_max, last_close)
+        
+        if y_max > y_min:
+            padding = (y_max - y_min) * 0.1
+            self.pw.setYRange(y_min - padding, y_max + padding, padding=0)
+        
+        # 1. 昨收/昨日最高/最低参考线
+        if last_close > 0:
+            inf_lc = pg.InfiniteLine(pos=last_close, angle=0, pen=pg.mkPen('#409cff', width=1, style=Qt.PenStyle.DashLine), 
+                                     label="昨收 {value:.2f}", labelOpts={'position': 0.9, 'color': '#409cff'})
+            self.pw.addItem(inf_lc)
+        
+        if last_high > 0 and last_high != last_close:
+            inf_lh = pg.InfiniteLine(pos=last_high, angle=0, pen=pg.mkPen('#ff4444', width=0.8, style=Qt.PenStyle.DotLine), 
+                                     label="昨高", labelOpts={'position': 0.8})
+            self.pw.addItem(inf_lh)
+            
+        if last_low > 0 and last_low != last_close:
+            inf_ll = pg.InfiniteLine(pos=last_low, angle=0, pen=pg.mkPen('#44cc44', width=0.8, style=Qt.PenStyle.DotLine), 
+                                     label="昨低", labelOpts={'position': 0.8})
+            self.pw.addItem(inf_ll)
+
+        # 2. 今日最高/最低实线
+        if high_day > 0:
+            inf_hi = pg.InfiniteLine(pos=high_day, angle=0, pen=pg.mkPen('#ff4444', width=1.2, style=Qt.PenStyle.SolidLine), 
+                                     label="今高", labelOpts={'position': 0.7})
+            self.pw.addItem(inf_hi)
+        if low_day > 0:
+            inf_lo = pg.InfiniteLine(pos=low_day, angle=0, pen=pg.mkPen('#44cc44', width=1.2, style=Qt.PenStyle.SolidLine), 
+                                     label="今低", labelOpts={'position': 0.7})
+            self.pw.addItem(inf_lo)
+
+        # 3. 价格曲线
+        p_color = '#FF4444' if (last_close > 0 and prices[-1] >= last_close) or (prices[-1] >= prices[0]) else '#44CC44'
+        self.pw.plot(times, prices, pen=pg.mkPen(p_color, width=3), name="价格")
+        
+        # 均价线 (金黄色虚线)
+        avg_price = [sum(prices[:i+1])/(i+1) for i in range(len(prices))]
+        self.pw.plot(times, avg_price, pen=pg.mkPen('#FFFF00', width=1.5, style=Qt.PenStyle.DashLine), name="均价")
+        
+        # 4. 成交量
+        p_min, p_max = min(prices), max(prices)
+        # 4. 成交量 (在主图下方叠加，自动缩放)
+        if vols:
+            p_min, p_max = min(prices), max(prices)
+            v_max = max(vols) if vols else 1
+            # 占据底部 20% 的空间
+            vol_scale = (p_max - p_min) * 0.2 / v_max if p_max > p_min else 0.1
+            
+            for i in range(len(times)):
+                # 颜色：红升绿降
+                color = '#FF4444' if i > 0 and prices[i] >= prices[i-1] else '#44CC44'
+                # 注意：目前 X 轴是索引 (0,1,2...), width 设为 0.6 即可
+                rect = pg.BarGraphItem(x=[times[i]], height=[vols[i] * vol_scale], width=0.6, brush=color, pen=color)
+                # 放在底部
+                rect.setPos(0, y_min - (y_max - y_min)*0.05) 
+                self.pw.addItem(rect)
+                
+    # ── [FIX] Persistence Support ────────────────────────────────────
+    def _get_config_key(self):
+        # 窗口记忆 Key，按类名记忆，这样所有详情窗采用统一位置
+        return self.__class__.__name__
+
+    def _restore_geometry(self):
+        try:
+            if not os.path.exists(WINDOW_CONFIG_FILE): return
+            with open(WINDOW_CONFIG_FILE, 'r', encoding='utf-8') as f:
+                config = json.load(f)
+            data = config.get(self._get_config_key(), {})
+            geom_hex = data.get("geometry")
+            if geom_hex:
+                self.restoreGeometry(QByteArray.fromHex(geom_hex.encode('ascii')))
+        except Exception: pass
+
+    def _save_geometry(self):
+        try:
+            config = {}
+            if os.path.exists(WINDOW_CONFIG_FILE):
+                with open(WINDOW_CONFIG_FILE, 'r', encoding='utf-8') as f:
+                    config = json.load(f)
+            
+            key = self._get_config_key()
+            if key not in config: config[key] = {}
+            
+            geometry = self.saveGeometry()
+            config[key]["geometry"] = bytes(geometry.toHex().data()).decode('ascii')
+            config[key]["last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            
+            with open(WINDOW_CONFIG_FILE, 'w', encoding='utf-8') as f:
+                json.dump(config, f, ensure_ascii=False, indent=2)
+        except Exception: pass
+
+    def closeEvent(self, event):
+        """关闭时保存位置信息"""
+        self._save_geometry()
+        super().closeEvent(event)
+
+class DataProcessWorker(QObject):
+    """Worker object to process realtime data in a separate QThread."""
+    finished = pyqtSignal()
+    
+    def __init__(self, detector):
+        super().__init__()
+        self.detector = detector
+        self.df_queue = []
+        self._is_running = True
+        
+    def add_data(self, df):
+        self.df_queue.append(df)
+        
+    def process_data(self):
+        """Continuously process data from the queue."""
+        while self._is_running:
+            if self.df_queue:
+                df = self.df_queue.pop(0)
+                try:
+                    # [HEARTBEAT] 后台数据处理心跳
+                    if self.detector.enable_log:
+                        logger.info(f"💓 [Worker] Processing heartbeat: Queue size={len(self.df_queue)}")
+                        
+                    self.detector.register_codes(df)
+                    self.detector.update_scores()
+                    self.finished.emit()
+                except Exception as e:
+                    logger.error(f"[SectorBiddingPanel Worker] Error: {e}")
+            else:
+                QThread.msleep(50)
+        # Emit finished again when loop exits to ensure thread knows it can quit
+        self.finished.emit()
+                
+    def stop(self):
+        self._is_running = False
+
+class SectorBiddingPanel(QWidget, WindowMixin):
+    """竞价和尾盘板块联动监控面板 v3"""
+
+    # ------------------------------------------------------------------ init
+    def __init__(self, main_window: Any):
+        # 🚀 [NEW] Centralized Data Hub Initialization (Multi-Point Protection)
+        # Ensure DataHub is ready in the Bidding Panel process
+        # self.data_hub = DataHubService.get_instance()
+        pass
+        
+        super().__init__(None)         # 独立窗口
+        self.main_window = main_window
+        rs = getattr(main_window, 'realtime_service', None)
+        self.detector = BiddingMomentumDetector(realtime_service=rs)
+
+        # 排序状态：(col_index, ascending)
+        self._sort_col = 4             # 默认按涨幅排序
+        self._sort_asc = False
+
+        # 状态记录
+        self._is_populating = False
+        self._last_selected_code = None
+        self._last_refresh_ts = 0
+        self._force_update_requested = False
+        self._sbc_test_windows = []     # 持有 SBC 测试窗口引用，防止 GC
+        self._is_history_mode = False   # [NEW] 历史复盘模式标志
+        self._history_date = ""         # [NEW] 历史数据日期
+        self._allow_real_close = False  # [NEW] 区分隐藏还是彻底关闭 (X按钮隐藏，工具栏按钮关闭)
+
+        self.setWindowTitle("🚀 竞价/尾盘板块联动监控 (Tick 订阅)")
+        self.resize(1100, 680)
+        
+        # Async Data Processing Worker - MUST be before UI init
+        self._worker_thread = QThread()  # No parent - managed manually
+        self._worker = DataProcessWorker(self.detector)
+        self._worker.moveToThread(self._worker_thread)
+        self._worker_thread.started.connect(self._worker.process_data)
+        self._worker.finished.connect(self._on_worker_finished)
+        self._worker_thread.start()
+
+        self._init_ui()
+        self._restore_geometry()
+        self._restore_ui_state()
+
+        # UI 刷新计时器 (保持定义但默认不启动，作为 fallback 或数据中断时的兜底)
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.timeout.connect(self._refresh_sector_list)
+        # self._refresh_timer.start(2000) # [CHANGE] 改为数据驱动
+
+        # 评分聚合计时器
+        self._score_timer = QTimer(self)
+        self._score_timer.timeout.connect(self.detector.update_scores)
+        # self._score_timer.start(5000) # [CHANGE] 改为数据驱动
+
+        # 🚀 [Proactive] 启动引导初始化
+        if hasattr(self.main_window, 'df_all') and self.main_window.df_all is not None and not self.main_window.df_all.empty:
+             self.on_realtime_data_arrived(self.main_window.df_all, force_update=True)
+             logger.info("📡 [SectorPanel] Cold start initialized with main window's df_all")
+        else:
+             if hasattr(self, 'status_lbl'):
+                 self.status_lbl.setText("⏳ 等待主窗口数据或手动刷新...")
+
+    def showEvent(self, event):
+        """窗口显示时，尝试触发初次刷新以填补白板"""
+        super().showEvent(event)
+        # 即使数据还未到，先清空加载一次状态
+        if self.sector_table.rowCount() == 0:
+            if hasattr(self, 'status_lbl'):
+                self.status_lbl.setText("🔄 准备首次数据评分映射...")
+            QTimer.singleShot(500, self.manual_refresh)
+
+    def _on_btn_close_clicked(self):
+        """工具栏'关闭'按钮触发的彻底退出"""
+        self._allow_real_close = True
+        self.close()
+
+    def closeEvent(self, event):
+        """处理窗口关闭事件，执行资源回收"""
+        # [FIX] 彻底移除 hide() 逻辑，允许正常退出
+
+        # 1. 先停止定时器，不产生新任务
+        if hasattr(self, '_refresh_timer'):
+            self._refresh_timer.stop()
+        if hasattr(self, '_score_timer'):
+            self._score_timer.stop()
+        # 2. 告知 worker 停止循环
+        if hasattr(self, '_worker'):
+            try:
+                self._worker.stop()
+            except Exception:
+                pass
+        # 3. 等待线程退出（最多 3 秒）
+        if hasattr(self, '_worker_thread') and self._worker_thread is not None:
+            thread = self._worker_thread
+            if thread.isRunning():
+                thread.quit()   # 请求事件循环退出（process_data 是普通 while，需要 _is_running 来退出）
+                if not thread.wait(3000):
+                    # 超时则强制终止
+                    logger.warning("[SectorBiddingPanel] Worker thread did not stop in time, terminating...")
+                    thread.terminate()
+                    thread.wait(500)
+            thread.deleteLater()   # 安全释放
+            self._worker_thread = None
+        
+        # [NEW] Persist scores and layout on close
+        self._save_geometry()
+        self._save_ui_state()
+        if hasattr(self, 'detector'):
+            self.detector.save_persistent_data()
+            
+        super().closeEvent(event)
+
+    def _save_ui_state(self):
+        """保存表格布局和状态"""
+        try:
+            scale = self._get_dpi_scale_factor()
+            data_to_save = {}
+            
+            # 保存各表状态 (Hex 格式)
+            data_to_save['sector_table_state'] = self.sector_table.horizontalHeader().saveState().toHex().data().decode()
+            data_to_save['stock_table_state'] = self.stock_table.horizontalHeader().saveState().toHex().data().decode()
+            data_to_save['watchlist_table_state'] = self.watchlist_table.horizontalHeader().saveState().toHex().data().decode()
+            
+            # 保存 Splitter 状态
+            data_to_save['splitter_h_state'] = self.splitter.saveState().toHex().data().decode()
+            data_to_save['v_splitter_state'] = self.v_splitter.saveState().toHex().data().decode()
+
+            config_file_path = self._get_config_file_path(WINDOW_CONFIG_FILE, scale)
+            
+            # 读取并合并现有配置
+            full_data = {}
+            if os.path.exists(config_file_path):
+                try:
+                    with open(config_file_path, "r", encoding="utf-8") as f:
+                        full_data = json.load(f)
+                except Exception: pass
+            
+            full_data[SETTINGS_SECTION + "_ui_state"] = data_to_save
+            with open(config_file_path, "w", encoding="utf-8") as f:
+                json.dump(full_data, f, ensure_ascii=False, indent=2)
+                
+            logger.debug(f"📊 [SectorPanel] UI state saved to {config_file_path}")
+        except Exception as e:
+            logger.error(f"Failed to save UI state: {e}")
+
+    def _restore_ui_state(self):
+        """恢复表格列宽、Splitter 状态等 UI 设置"""
+        try:
+            scale = self._get_dpi_scale_factor()
+            config_file_path = self._get_config_file_path(WINDOW_CONFIG_FILE, scale)
+            if not os.path.exists(config_file_path):
+                return
+                
+            with open(config_file_path, "r", encoding="utf-8") as f:
+                full_data = json.load(f)
+            
+            ui_state = full_data.get(SETTINGS_SECTION + "_ui_state")
+            if not ui_state:
+                return
+            
+            # 恢复各表列状态
+            if 'sector_table_state' in ui_state:
+                self.sector_table.horizontalHeader().restoreState(QByteArray.fromHex(ui_state['sector_table_state'].encode()))
+            if 'stock_table_state' in ui_state:
+                self.stock_table.horizontalHeader().restoreState(QByteArray.fromHex(ui_state['stock_table_state'].encode()))
+            if 'watchlist_table_state' in ui_state:
+                self.watchlist_table.horizontalHeader().restoreState(QByteArray.fromHex(ui_state['watchlist_table_state'].encode()))
+            
+            # 恢复 Splitter 比例
+            if 'splitter_h_state' in ui_state:
+                self.splitter.restoreState(QByteArray.fromHex(ui_state['splitter_h_state'].encode()))
+            if 'v_splitter_state' in ui_state:
+                self.v_splitter.restoreState(QByteArray.fromHex(ui_state['v_splitter_state'].encode()))
+            
+            logger.debug("📊 [SectorPanel] UI state restored")
+        except Exception as e:
+            logger.error(f"Failed to restore UI state: {e}")
+
+
+    # ------------------------------------------------------------------ UI
+    def _init_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(2, 2, 2, 2)
+        root.setSpacing(2)
+
+        # ── 紧凑工具栏 ──────────────────────────────────────────────────
+        bar = QFrame()
+        bar.setFrameShape(QFrame.Shape.StyledPanel)
+        bar_lay_main = QVBoxLayout(bar)
+        bar_lay_main.setContentsMargins(4, 2, 4, 2)
+        bar_lay_main.setSpacing(2)
+        
+        # 第一排工具栏
+        bar_lay_1 = QHBoxLayout()
+        bar_lay_1.setSpacing(6)
+
+        bold = QFont()
+        bold.setBold(True)
+
+        # 策略开关
+        self.cb_new_high   = self._make_cb("新高",    'new_high',        bar_lay_1)
+        self.cb_ma_rebound = self._make_cb("MA回踩高开", 'ma_rebound',   bar_lay_1)
+        self.cb_surge_vol  = self._make_cb("放量",     'surge_vol',       bar_lay_1)
+        self.cb_consec     = self._make_cb("连续拉升", 'consecutive_up',  bar_lay_1)
+
+        bar_lay_1.addStretch()
+        # 🚀 [NEW] Rearrange Button
+        self.btn_tile = QPushButton("窗口重排")
+        self.btn_tile.setFixedWidth(70)
+        self.btn_tile.setStyleSheet("background-color: #444; color: #00ff88; border: 1px solid #00ff88;")
+        self.btn_tile.clicked.connect(self._on_rearrange_clicked)
+        bar_lay_1.addWidget(self.btn_tile)
+
+        bar_lay_1.addWidget(self._sep())
+
+        bar_lay_1.addWidget(QLabel("放量倍≥"))
+        self.spin_vol_ratio = self._make_spin(1.0, 10.0, 0.1,
+            self.detector.strategies['surge_vol']['min_ratio'])
+        bar_lay_1.addWidget(self.spin_vol_ratio)
+
+        bar_lay_1.addWidget(QLabel(" 涨幅%"))
+        self.spin_pct_min = self._make_spin(-20, 20, 0.5,
+            self.detector.strategies['pct_change']['min'])
+        bar_lay_1.addWidget(self.spin_pct_min)
+        bar_lay_1.addWidget(QLabel("~"))
+        self.spin_pct_max = self._make_spin(-20, 20, 0.5,
+            self.detector.strategies['pct_change']['max'])
+        bar_lay_1.addWidget(self.spin_pct_max)
+
+        for w in [self.spin_vol_ratio, self.spin_pct_min, self.spin_pct_max]:
+            w.valueChanged.connect(self._on_strategy_changed)
+
+        bar_lay_1.addSpacing(4)
+        bar_lay_1.addWidget(self._sep())
+        
+        # [NEW] Search Bar
+        bar_lay_1.addWidget(QLabel("🔍搜索:"))
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("例如: MA60反转 涨幅>3")
+        self.search_input.setFixedWidth(180)
+        self.search_input.returnPressed.connect(self._on_search_triggered)
+        bar_lay_1.addWidget(self.search_input)
+        
+        self.btn_search = QPushButton("查询")
+        self.btn_search.setFixedWidth(55)
+        self.btn_search.clicked.connect(self._on_search_triggered)
+        bar_lay_1.addWidget(self.btn_search)
+        
+        self.btn_clear_search = QPushButton("清除")
+        self.btn_clear_search.setFixedWidth(55)
+        self.btn_clear_search.clicked.connect(self._on_search_cleared)
+        bar_lay_1.addWidget(self.btn_clear_search)
+        
+        bar_lay_1.addStretch()
+        bar_lay_main.addLayout(bar_lay_1)
+
+        # 第二排工具栏
+        bar_lay_2 = QHBoxLayout()
+        bar_lay_2.setSpacing(6)
+        
+        self.btn_refresh = QPushButton("刷新 🔄")
+        self.btn_refresh.setFixedWidth(65)
+        self.btn_refresh.clicked.connect(self.manual_refresh)
+        bar_lay_2.addWidget(self.btn_refresh)
+
+        self.cb_log = QCheckBox("Log")
+        self.cb_log.setToolTip("开启/关闭后台日志输出")
+        self.cb_log.setChecked(self.detector.enable_log)
+        self.cb_log.stateChanged.connect(self._on_strategy_changed)
+        bar_lay_2.addWidget(self.cb_log)
+
+        self.btn_close = QPushButton("关闭 ✖")
+        self.btn_close.setFixedWidth(55)
+        self.btn_close.clicked.connect(self._on_btn_close_clicked)
+        bar_lay_2.addWidget(self.btn_close)
+
+        bar_lay_2.addWidget(self._sep())
+
+        self.btn_history = QPushButton("历史复盘 📂")
+        self.btn_history.setFixedWidth(85)
+        self.btn_history.clicked.connect(self._on_history_load_clicked)
+        bar_lay_2.addWidget(self.btn_history)
+
+        self.btn_live = QPushButton("实时 📡")
+        self.btn_live.setFixedWidth(65)
+        self.btn_live.setStyleSheet("background-color: #2a3a4a; color: #00ff88; font-weight: bold;")
+        self.btn_live.clicked.connect(self._on_back_to_live_clicked)
+        self.btn_live.setVisible(False) # 初始隐藏
+        bar_lay_2.addWidget(self.btn_live)
+
+
+        # ── [NEW] SBC Test Buttons ──
+        bar_lay_2.addWidget(self._sep())
+        
+        self.btn_sbc_live = QPushButton("SBC实时⚡")
+        self.btn_sbc_live.setFixedWidth(85)
+        self.btn_sbc_live.setStyleSheet("background-color: #2a3a4a; color: #00ff88; font-weight: bold;")
+        self.btn_sbc_live.setToolTip("使用Sina实时数据验证SBC信号 (需在个股表选中代码)")
+        self.btn_sbc_live.clicked.connect(lambda: self._run_sbc_test(True))
+        bar_lay_2.addWidget(self.btn_sbc_live)
+
+        self.btn_sbc_replay = QPushButton("SBC回放")
+        self.btn_sbc_replay.setFixedWidth(75)
+        self.btn_sbc_replay.setStyleSheet("background-color: #2a3a4a; color: #aad4ff;")
+        self.btn_sbc_replay.setToolTip("使用本地缓存/日线数据执行SBC逻辑回放")
+        self.btn_sbc_replay.clicked.connect(lambda: self._run_sbc_test(False))
+        bar_lay_2.addWidget(self.btn_sbc_replay)
+
+        bar_lay_2.addWidget(self._sep())
+
+        self.status_lbl = QLabel("等待数据...")
+        self.status_lbl.setStyleSheet("color:#FFA500;font-weight:bold;")
+        bar_lay_2.addWidget(self.status_lbl)
+        bar_lay_2.addStretch()
+        
+        bar_lay_main.addLayout(bar_lay_2)
+
+        # 第三排工具栏：门槛与灵敏度
+        bar_lay_3 = QHBoxLayout()
+        bar_lay_3.setSpacing(6)
+
+        bar_lay_3.addWidget(QLabel("🎯 个股分≥"))
+        self.spin_score_threshold = self._make_spin(0.0, 20.0, 0.5, self.detector.score_threshold)
+        self.spin_score_threshold.valueChanged.connect(self._on_strategy_changed)
+        bar_lay_3.addWidget(self.spin_score_threshold)
+        
+        bar_lay_3.addWidget(self._sep())
+        
+        bar_lay_3.addWidget(QLabel(" 观测时长:"))
+        self.btn_sub_10 = QPushButton("-10m")
+        self.btn_sub_10.setFixedWidth(45)
+        self.btn_sub_10.clicked.connect(lambda: self._adjust_interval(-10))
+        bar_lay_3.addWidget(self.btn_sub_10)
+        
+        self.lbl_interval = QLabel(f"{int(self.detector.comparison_interval/60)}m")
+        self.lbl_interval.setStyleSheet("color: #00ff88; font-weight: bold; min-width: 30px;")
+        self.lbl_interval.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        bar_lay_3.addWidget(self.lbl_interval)
+        
+        self.btn_add_10 = QPushButton("+10m")
+        self.btn_add_10.setFixedWidth(45)
+        self.btn_add_10.clicked.connect(lambda: self._adjust_interval(10))
+        bar_lay_3.addWidget(self.btn_add_10)
+
+        bar_lay_3.addStretch()
+
+        bar_lay_3.addWidget(QLabel(" 🏗️ 板块分≥"))
+        self.spin_sector_min_score = self._make_spin(0.0, 50.0, 0.5, self.detector.sector_min_score)
+        bar_lay_3.addWidget(self.spin_sector_min_score)
+
+        bar_lay_3.addWidget(QLabel(" 🔥 强度≥"))
+        self.spin_sector_score_threshold = self._make_spin(0.0, 500.0, 5.0, getattr(self.detector, 'sector_score_threshold', 5.0))
+        bar_lay_3.addWidget(self.spin_sector_score_threshold)
+
+        bar_lay_3.addWidget(self._sep())
+
+        bar_lay_3.addWidget(QLabel(" 📉 最小振幅%:"))
+        self.spin_amplitude_min = self._make_spin(0.0, 10.0, 0.5, self.detector.strategies['amplitude']['min'])
+        bar_lay_3.addWidget(self.spin_amplitude_min)
+
+        bar_lay_3.addWidget(QLabel(" 🧱 连红K棒:"))
+        self.spin_consec_bars = self._make_spin(1, 10, 1, self.detector.strategies['consecutive_up']['bars'])
+        bar_lay_3.addWidget(self.spin_consec_bars)
+
+        for w in [self.spin_score_threshold, self.spin_sector_min_score, 
+                 self.spin_sector_score_threshold, self.spin_amplitude_min, self.spin_consec_bars]:
+            w.valueChanged.connect(self._on_strategy_changed)
+
+        bar_lay_3.addStretch()
+        bar_lay_main.addLayout(bar_lay_3)
+
+        root.addWidget(bar)
+
+        # ── 主体：Splitter ───────────────────────────────────────────────
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+
+        # 左：板块排行
+        left = QWidget()
+        llay = QVBoxLayout(left)
+        llay.setContentsMargins(0, 0, 0, 0)
+        llay.setSpacing(2)
+        lbl_sec = QLabel(" 活跃板块 (双击联动)")
+        lbl_sec.setStyleSheet("font-weight:bold;background:#2a2a3e;color:#aad4ff;padding:2px;")
+        llay.addWidget(lbl_sec)
+
+        self.sector_table = QTableWidget(0, 5)
+        self.sector_table.setHorizontalHeaderLabels(['板块', '强度', '涨跌', '龙头', '状态'])
+        self.sector_table.setAlternatingRowColors(True)
+        self.sector_table.setFont(QFont("Microsoft YaHei", 9))
+        self.sector_table.verticalHeader().setVisible(False)
+        self.sector_table.verticalHeader().setDefaultSectionSize(25) # 紧凑行高
+        self.sector_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.sector_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.sector_table.setAlternatingRowColors(True)
+        self.sector_table.setFont(QFont("Microsoft YaHei", 9))
+        self.sector_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        # self.sector_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.sector_table.setSortingEnabled(True)
+        self.sector_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.sector_table.customContextMenuRequested.connect(self._on_sector_context_menu)
+        
+        self.sector_table.itemSelectionChanged.connect(self._on_sector_table_selection_changed)
+        self.sector_table.cellDoubleClicked.connect(self._on_sector_table_dblclick)
+        self.sector_table.cellClicked.connect(self._on_sector_table_cell_clicked)
+        # [NEW] 排序后自动滚动到顶部
+        self.sector_table.horizontalHeader().sortIndicatorChanged.connect(lambda: self.sector_table.scrollToTop())
+        llay.addWidget(self.sector_table)
+        self.splitter.addWidget(left)
+
+        # 右：个股明细
+        right = QWidget()
+        rlay = QVBoxLayout(right)
+        rlay.setContentsMargins(0, 0, 0, 0)
+        rlay.setSpacing(2)
+
+        # 龙头迷你 K 线
+        self.kline_lbl = QLabel("─" * 40)
+        self.kline_lbl.setFont(QFont("Courier New", 11))
+        self.kline_lbl.setStyleSheet(
+            "background:#0d1b2a;color:#00ff88;padding:3px 6px;border-radius:3px;"
+        )
+        rlay.addWidget(self.kline_lbl)
+
+        self.leader_lbl = QLabel("")
+        self.leader_lbl.setStyleSheet("color:#FF6666;font-weight:bold;font-size:12px;")
+        rlay.addWidget(self.leader_lbl)
+
+        # 个股表（带排序）
+        COLS = ['代码', '名称', '角色', '现价', '涨幅%', '涨跌', 'dff', '分时走势', '形态暗示(安)']
+        self.stock_table = QTableWidget(0, len(COLS))
+        self.stock_table.setHorizontalHeaderLabels(COLS)
+        hdr = self.stock_table.horizontalHeader()
+        if hdr:
+            hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+            # 🚀 [C-Reinforcement] 显式设置各列初始宽度与伸缩行为
+            self.stock_table.setColumnWidth(0, 65)  # 代码
+            self.stock_table.setColumnWidth(1, 75)  # 名称
+            self.stock_table.setColumnWidth(2, 60)  # 角色
+            self.stock_table.setColumnWidth(3, 65)  # 现价
+            self.stock_table.setColumnWidth(4, 75)  # 涨幅
+            self.stock_table.setColumnWidth(5, 120) # 涨跌 [p_diff (pct_slc)]
+            self.stock_table.setColumnWidth(6, 60)  # dff
+            self.stock_table.setColumnWidth(7, 95)  # 分时走势 (绘图列)
+            
+            # 最后一列“形态暗示”设置为自动拉伸，确前面的列位置固定
+            hdr.setSectionResizeMode(len(COLS)-1, QHeaderView.ResizeMode.Stretch)
+            
+            hdr.sectionClicked.connect(self._on_header_clicked)
+        self.stock_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.stock_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.stock_table.customContextMenuRequested.connect(self._show_context_menu)
+        self.stock_table.cellClicked.connect(self.on_stock_clicked)  # 点击联动
+        self.stock_table.cellDoubleClicked.connect(self._on_stock_double_clicked) # 双击放大
+        self.stock_table.currentCellChanged.connect(self.on_stock_cell_changed) # 键盘光标联动
+        self.stock_table.setAlternatingRowColors(True)
+        self.stock_table.setFont(QFont("Microsoft YaHei", 9))
+        self.stock_table.setSortingEnabled(False)   # 手动排序
+        self.stock_table.setItemDelegateForColumn(7, TrendDelegate(self)) # [FIX] 对准分时走势列
+        vh = self.stock_table.verticalHeader()
+        if vh: vh.setDefaultSectionSize(32) # 紧凑行高
+        rlay.addWidget(self.stock_table)
+        self.splitter.addWidget(right)
+
+        # [MODIFIED] Default ratio 4.5:5.5
+        self.splitter.setSizes([495, 605]) 
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+
+        # ── [NEW] 底部：当日重点表 (Watchlist) ───────────────────────────
+        self.v_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.v_splitter.setChildrenCollapsible(False)
+        self.v_splitter.addWidget(self.splitter)
+
+        self.watchlist_group = QGroupBox("📋 当日重点表 (共 0 只, 涨停/溢出个股)")
+        self.watchlist_group.setStyleSheet("QGroupBox { font-weight:bold; color:#aad4ff; }")
+        w_lay = QVBoxLayout(self.watchlist_group)
+        w_lay.setContentsMargins(2, 6, 2, 2)
+        
+        W_COLS = ['代码', '名称', '涨幅%', '核心板块', '触发时间', '状态/原因']
+        self.watchlist_table = QTableWidget(0, len(W_COLS))
+        self.watchlist_table.setHorizontalHeaderLabels(W_COLS)
+        self.watchlist_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        # self.watchlist_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self.watchlist_table.verticalHeader().setVisible(False)
+        self.watchlist_table.verticalHeader().setDefaultSectionSize(25) # 紧凑行高
+        self.watchlist_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.watchlist_table.setAlternatingRowColors(True)
+        self.watchlist_table.setFont(QFont("Microsoft YaHei", 9))
+        self.watchlist_table.setSortingEnabled(True) # [ADD] Enable table clicking/sorting
+        self.watchlist_table.horizontalHeader().setSortIndicator(4, Qt.SortOrder.DescendingOrder)
+        self.watchlist_table.cellClicked.connect(self._on_watchlist_clicked)
+        self.watchlist_table.cellDoubleClicked.connect(self._on_watchlist_dblclick)
+        self.watchlist_table.currentCellChanged.connect(self._on_watchlist_cell_changed)
+        # [NEW] 排序后自动滚动到顶部
+        self.watchlist_table.horizontalHeader().sortIndicatorChanged.connect(lambda: self.watchlist_table.scrollToTop())
+        
+        # 启用右键菜单支持 (用于联动活跃板块)
+        self.watchlist_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.watchlist_table.customContextMenuRequested.connect(self._on_watchlist_context_menu)
+        
+        w_lay.addWidget(self.watchlist_table)
+        self.v_splitter.addWidget(self.watchlist_group)
+        self.v_splitter.setSizes([500, 180]) # 默认分配比例
+        
+        root.addWidget(self.v_splitter, 1)   # stretch=1 撑满剩余高度
+
+    # ------------------------------------------------------------------ helpers
+    def _make_cb(self, text: str, key: str, layout: QHBoxLayout) -> QCheckBox:
+        cb = QCheckBox(text)
+        cb.setChecked(self.detector.strategies[key]['enabled'])
+        cb.stateChanged.connect(self._on_strategy_changed)
+        layout.addWidget(cb)
+        return cb
+
+    @staticmethod
+    def _make_spin(lo, hi, step, val) -> QDoubleSpinBox:
+        sp = QDoubleSpinBox()
+        sp.setRange(lo, hi)
+        sp.setSingleStep(step)
+        sp.setValue(val)
+        sp.setFixedWidth(58)
+        return sp
+
+    @staticmethod
+    def _sep() -> QFrame:
+        f = QFrame()
+        f.setFrameShape(QFrame.Shape.VLine)
+        f.setStyleSheet("color:#555;")
+        return f
+
+    # ------------------------------------------------------------------ data
+    def manual_refresh(self):
+        """手动触发评分计算和 UI 刷新 (增加防抖和状态反馈)"""
+        if not hasattr(self, 'btn_refresh'): return
+        
+        try:
+            # 1. 按钮防抖与反馈
+            self.btn_refresh.setEnabled(False)
+            self.btn_refresh.setText("扫描中...")
+            if hasattr(self, 'status_lbl'):
+                self.status_lbl.setText("⏳ 正在后台重新扫描数据及板块...")
+                self.status_lbl.setStyleSheet("color: #00ff88; font-weight: bold;")
+            
+            # [FIX] 利用现有的 QThread (_worker) 安全执行，解决 "Timers can only be used with threads started with QThread"
+            if hasattr(self.main_window, 'df_all') and self.main_window.df_all is not None:
+                # [NEW] 手动刷新时同时重置观测锚点，使用户能看到“从点击瞬间开始”的增量变化
+                self.detector.reset_observation_anchors()
+                self.on_realtime_data_arrived(self.main_window.df_all, force_update=True)
+            else:
+                self.detector.reset_observation_anchors()
+                self._force_update_requested = True
+                if hasattr(self, '_worker'):
+                    self._worker.finished.emit() # 无全量数据时只单纯触发刷新流程
+            
+            # 使用 QTimer 设置按钮防抖恢复
+            QTimer.singleShot(2500, lambda: self.btn_refresh.setEnabled(True))
+            QTimer.singleShot(2500, lambda: self.btn_refresh.setText("刷新 🔄"))
+            
+        except Exception as e:
+            logger.error(f"Manual refresh failed: {e}")
+            self.btn_refresh.setEnabled(True)
+            self.btn_refresh.setText("刷新 🔄")
+
+    def _run_sbc_test(self, use_live: bool, code: str = None, extra_lines: dict = None):
+        """调用 SBC 信号验证逻辑"""
+        # 检查是否已有线程正在运行
+        if hasattr(self, '_sbc_thread') and self._sbc_thread.isRunning():
+            QMessageBox.information(self, "请稍候", f"后台正在对 {self._sbc_thread.code} 进行验证，请等待完成后再试。")
+            return
+
+        if not code:
+            code = self._get_selected_stock()
+            
+        if not code:
+            QMessageBox.warning(self, "未选中个股", "请在个股表或重点表中先选中一只个股再执行测试。")
+            return
+            
+        from PyQt6.QtGui import QGuiApplication
+        from PyQt6.QtCore import Qt
+        modifiers = QGuiApplication.keyboardModifiers()
+        is_multi_window = bool(modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
+        self._sbc_test_is_multi = is_multi_window
+        
+        # 尝试获取主窗口的 HDF5 锁
+        hdf5_lock = getattr(self.main_window, 'hdf5_mutex', None)
+        
+        # 记录正在测试的状态
+        status_msg = f"正在测试 {code} ({'实时' if use_live else '回放'})..."
+        if hasattr(self, 'status_lbl'):
+            self.status_lbl.setText(f"⏳ {status_msg}")
+            self.status_lbl.setStyleSheet("color: yellow; font-weight: bold;")
+        
+        # 创建并启动后台线程
+        self._sbc_thread = SBCTestThread(code, use_live, hdf5_lock=hdf5_lock, extra_lines=extra_lines)
+        self._sbc_thread.finished_data.connect(self._on_sbc_test_finished)
+        self._sbc_thread.error_occurred.connect(self._on_sbc_test_error)
+        self._sbc_thread.start()
+        
+        logger.info(f"⏳ SBC 信号测试已启动后台线程: {code} (Live Mode: {use_live})")
+
+    def _on_sbc_test_finished(self, data: dict):
+        """SBC 测试完成回调"""
+        try:
+            # 动态导入可视化函数
+            try:
+                from stock_visual_utils import show_chart_with_signals
+            except ImportError:
+                from stock_standalone.stock_visual_utils import show_chart_with_signals
+            
+            # 管理窗口引用，防止被回收
+            if not hasattr(self, '_sbc_test_windows'):
+                self._sbc_test_windows = []
+            self._sbc_test_windows = [w for w in self._sbc_test_windows if w.isVisible()]
+            
+            is_multi = getattr(self, '_sbc_test_is_multi', False)
+            existing_win = self._sbc_test_windows[-1] if self._sbc_test_windows and not is_multi else None
+            
+            # 使用返回的结果包调用可视化
+            win = show_chart_with_signals(
+                data["viz_df"],
+                data["signals"],
+                data["title"],
+                avg_series=data["avg_series"],
+                time_labels=data["time_labels"],
+                use_line=data["use_line"],
+                extra_lines=data.get("extra_lines"),
+                existing_win=existing_win
+            )
+            
+            if win and win not in self._sbc_test_windows:
+                self._sbc_test_windows.append(win)
+                logger.info(f"✅ SBC 可视化窗口已创建: {data['title']}")
+            
+            if hasattr(self, 'status_lbl'):
+                self.status_lbl.setText(f"✅ SBC 测试完成: {data['title']}")
+                self.status_lbl.setStyleSheet("color: #00FF00; font-weight: bold;")
+                # 5秒后还原
+                QTimer.singleShot(5000, lambda: self.status_lbl.setText("准备就绪"))
+                
+        except Exception as e:
+            logger.error(f"SBC 可视化显示失败: {e}")
+            self._on_sbc_test_error(f"渲染图表失败: {str(e)}")
+
+    def _on_sbc_test_error(self, err_msg: str):
+        """线程出错回调"""
+        logger.error(f"❌ SBC 测试线程出错: {err_msg}")
+        if hasattr(self, 'status_lbl'):
+            self.status_lbl.setText("❌ SBC 错误")
+            self.status_lbl.setStyleSheet("color: red; font-weight: bold;")
+        QMessageBox.critical(self, "SBC 测试错误", err_msg)
+
+    def _get_selected_stock(self) -> Optional[str]:
+        """提取当前选中的个股代码"""
+        # 1. 优先检查中间个股明细表
+        row = self.stock_table.currentRow()
+        if row >= 0:
+            it = self.stock_table.item(row, 0)
+            if it: return it.text()
+            
+        # 2. 兜底检查底部重点表
+        row = self.watchlist_table.currentRow()
+        if row >= 0:
+            it = self.watchlist_table.item(row, 0)
+            if it: return it.text()
+            
+        return None
+
+    def on_realtime_data_arrived(self, df_all, force_update=False):
+        """主线程调用，将数据推入后台线程列队避免卡顿 UI"""
+        if self._is_history_mode:
+            return # [NEW] 历史模式下拦截实时数据
+        try:
+            # Drop obsolete frames if we are piling up
+            if len(self._worker.df_queue) > 1:
+                 self._worker.df_queue.clear()
+                 
+            self._worker.add_data(df_all)
+            
+            # Record force_update request state
+            self._force_update_requested = force_update
+            
+        except Exception as e:
+            logger.error(f"[SectorBiddingPanel] queue realtime_data failed: {e}")
+
+    def _on_worker_finished(self):
+        """在主线程被调用，由后台真正计算完毕后触发UI更新"""
+        try:
+            now = time.time()
+            
+            # [REFINED] 动态获取 sleep 时间，直接从已经导入的 cct.CFG 获取
+            try:
+                # cct (JohnsonUtil.commonTips) 已经在模块顶部导入
+                limit = float(getattr(cct.CFG, 'duration_sleep_time', 5.0))
+            except:
+                limit = 5.0
+                
+            # 允许竞价期间更快速刷新 (最低 1s)
+            limit = max(1.0, limit)
+            
+            if getattr(self, '_force_update_requested', False) or (now - self._last_refresh_ts >= limit):
+                # [HEARTBEAT] 前台刷新心跳
+                if self.detector.enable_log:
+                    logger.info(f"💓 [Board Panel] Refreshing heartbeat: Total sectors={len(self.detector.active_sectors)}")
+                    
+                self._refresh_sector_list()
+                self._last_refresh_ts = now
+                self._force_update_requested = False
+                
+        except Exception as e:
+            logger.error(f"[SectorBiddingPanel] _on_worker_finished err: {e}")
+
+    # ------------------------------------------------------------------ UI refresh
+    def _refresh_sector_list(self):
+        # 1. 安全检查，防止初始化过程中的过早调用
+        if not hasattr(self, '_worker') or self._worker is None:
+            return
+            
+        # 2. 如果还在排队（尤其是第一次注册大量个股），在 UI 提示
+        if self._worker.df_queue:
+            if hasattr(self, 'status_lbl'):
+                self.status_lbl.setText(f"📡 正在拉取个股分时 (队列: {len(self._worker.df_queue)})...")
+                self.status_lbl.setStyleSheet("color: #FFD700; font-weight: bold;")
+        
+        sectors = self.detector.get_active_sectors()
+        
+        if not sectors:
+            # 如果目前没有活跃板块，在状态栏提示
+            if hasattr(self, 'status_lbl') and not self._worker.df_queue:
+                self.status_lbl.setText("📝 目前无满足门槛的活跃板块")
+                self.status_lbl.setStyleSheet("color: #AAAAAA;")
+            return
+        
+        now_str = datetime.now().strftime("%H:%M:%S")
+        if hasattr(self, 'status_lbl'):
+            self.status_lbl.setText(f"✅ 刷新完成 ({now_str}) | 活跃板块: {len(sectors)}")
+            self.status_lbl.setStyleSheet("color: #aad4ff; font-weight: bold;")
+        
+        # 1. 记录当前选中的板块名，以便在刷新后恢复
+        selected_sector = ""
+        items = self.sector_table.selectedItems()
+        if items:
+            selected_sector = self.sector_table.item(items[0].row(), 0).data(Qt.ItemDataRole.UserRole)
+            
+        self.sector_table.blockSignals(True)
+        self.sector_table.setSortingEnabled(False) # 填充时静默
+        self.sector_table.setRowCount(0)
+        
+        # 2. 填充表格
+        for i, sdata in enumerate(sectors):
+            sn = sdata['sector']
+            sc = sdata['score']
+            tags = sdata.get('tags', '')
+            lp = sdata.get('leader_pct', 0)
+            ln = sdata.get('leader_name', '未知')
+            
+            # 选择颜色和图标
+            if sc >= 15: # 归一化后的新门槛
+                color = "#FF3333" # 强攻红
+                icon_char = "🔥"
+            elif sc >= 8:
+                color = "#FF9900" # 蓄势橙
+                icon_char = "⚡"
+            else:
+                color = "#AAAAAA" # 观测灰
+                icon_char = "📊"
+
+            self.sector_table.insertRow(i)
+            
+            # 第一列：板块名 (带图标)
+            item_name = QTableWidgetItem(f"{icon_char} {sn}")
+            item_name.setData(Qt.ItemDataRole.UserRole, sn)
+            item_name.setForeground(QColor(color))
+            self.sector_table.setItem(i, 0, item_name)
+            
+            diff = sdata.get('score_diff', 0.0)
+            
+            item_score = NumericTableWidgetItem(f"{sc:.1f}")
+            item_score.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            item_score.setForeground(QColor(color))
+            self.sector_table.setItem(i, 1, item_score)
+            
+            # 第三列：涨跌 (独立列，显示增量并支持排序)
+            diff_text = f"{diff:+.1f}" if diff != 0 else "0.0"
+            item_diff = NumericTableWidgetItem(diff_text)
+            item_diff.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            
+            # 颜色逻辑：如果有显著增长变红，显著下跌变绿
+            if diff > 0.1:
+                item_diff.setForeground(QColor("#FF4444"))
+            elif diff < -0.1:
+                item_diff.setForeground(QColor("#44CC44"))
+            else:
+                item_diff.setForeground(QColor(color))
+                
+            self.sector_table.setItem(i, 2, item_diff)
+            
+            # 第四列：龙头股 (名+幅)
+            item_leader = QTableWidgetItem(f"{ln} ({lp:+.1f}%)")
+            item_leader.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self.sector_table.setItem(i, 3, item_leader)
+            
+            # 第五列：状态标签
+            item_tag = QTableWidgetItem(tags)
+            item_tag.setFont(QFont("Microsoft YaHei", 8))
+            self.sector_table.setItem(i, 4, item_tag)
+
+            # 恢复之前的选择
+            if sn == selected_sector:
+                self.sector_table.selectRow(i)
+        
+        self.sector_table.setSortingEnabled(True)
+        self.sector_table.blockSignals(False)
+        
+        # 3. 自动选中第一个
+        if not self.sector_table.selectedItems() and self.sector_table.rowCount() > 0:
+            self.sector_table.selectRow(0)
+        
+        # 🚦 [FIX] 强制触发：无论是否 auto_select，只要有选中项，都重刷一次右侧个股表
+        # 否则如果板块选择没变，右侧数据（现价/涨幅）就不会随刷新周期更新
+        if self.sector_table.selectedItems():
+            self._on_sector_table_selection_changed()
+        
+        # 4. 更新状态栏
+        sub_cnt = len(self.detector._subscribed)
+        sess = self._session_str()
+        
+        # [NEW] Render total hits if search is active
+        if hasattr(self, '_active_search_query') and self._active_search_query:
+            self.status_lbl.setText(f"[{sess}] 过滤模式 | 关键字: {self._active_search_query}")
+        else:
+            if hasattr(self, 'status_lbl'):
+                self.status_lbl.setText(f"[{sess}] 订阅:{sub_cnt}  活跃板块:{len(sectors)}")
+
+        # 5. [NEW] 更新底部重点表
+        self._populate_watchlist()
+
+    # ------------------------------------------------------------------ sector select
+    def _on_sector_table_selection_changed(self):
+        """板块表选中项变更 → 刷新个股列表"""
+        curr_row = self.sector_table.currentRow()
+        if curr_row < 0:
+            self.stock_table.setRowCount(0)
+            return
+
+        # 获取当前单元格的内容，Data 被存在第一列
+        item = self.sector_table.item(curr_row, 0)
+        if not item: return
+        
+        sn = item.data(Qt.ItemDataRole.UserRole)
+        # 遍历探测器中的活跃板块，找到匹配的数据
+        for d in self.detector.get_active_sectors():
+            if d['sector'] == sn:
+                self._populate_table(d)
+                
+                # [NEW] 联动逻辑：如果是用户光标切换（且不是正在刷新的静默状态），自动联动龙头
+                if self.sector_table.hasFocus():
+                    leader_code = d.get('leader')
+                    if leader_code:
+                        self._link_code(leader_code, focus_widget=self.sector_table)
+                return
+
+    def _on_sector_table_cell_clicked(self, row, col):
+        """点击板块表单元格 → 自动联动龙头"""
+        item = self.sector_table.item(row, 0)
+        if not item: return
+        
+        sn = item.data(Qt.ItemDataRole.UserRole)
+        for d in self.detector.get_active_sectors():
+            if d['sector'] == sn:
+                # 无论点击哪一列，都联动该板块的龙头
+                self._link_code(d['leader'], focus_widget=self.sector_table)
+                break
+
+    def _on_sector_table_dblclick(self, row, col):
+        """双击板块行 → 将龙头代码同步联动 (TK/Qt) + 复制板块名称"""
+        item = self.sector_table.item(row, 0)
+        if not item: return
+        
+        sn = item.data(Qt.ItemDataRole.UserRole)
+        # 复制板块名称到剪贴板
+        self._copy_to_clipboard(str(sn))
+        
+        for d in self.detector.get_active_sectors():
+            if d['sector'] == sn:
+                # 执行代码联动 (Link Code)
+                self._link_code(d['leader'])
+                break
+
+    # [DEPRECATED] 兼容性占位
+    def _on_sector_selected(self, cur, _prev):
+        pass
+
+    def _on_sector_dblclick(self, item):
+        pass
+
+    # ------------------------------------------------------------------ search functionality
+    def _on_search_triggered(self):
+        query = self.search_input.text().strip()
+        if not query:
+            query = self.search_input.placeholderText().replace("例如: ", "").strip()
+            self.search_input.setText(query)
+        self._active_search_query = query
+        self.manual_refresh()
+        
+    def _on_search_cleared(self):
+        self.search_input.clear()
+        self._active_search_query = ""
+        self.manual_refresh()
+        
+    def _evaluate_search_condition(self, query_str: str, row_data: dict) -> bool:
+        """
+        Evaluate natural queries like "MA60反转 涨幅>3 涨幅<8".
+        Returns True if row_data matches ALL whitespace-separated conditions.
+        """
+        if not query_str:
+            return True
+            
+        conditions = query_str.split()
+        
+        for cond in conditions:
+            # Check for numeric comparators: >, <, >=, <=, =
+            match = re.search(r'(涨幅|现价|量比)(>=|<=|>|<|==|=)([-+]?\d*\.?\d+)', cond)
+            if match:
+                field, op, val_str = match.groups()
+                try:
+                    target_val = float(val_str)
+                    actual_val = 0.0
+                    
+                    if field == '涨幅':
+                        actual_val = row_data.get('pct', 0.0)
+                        if 'leader_pct' in row_data:
+                            actual_val = row_data.get('leader_pct', 0.0) 
+                    elif field == '现价':
+                        actual_val = row_data.get('price', 0.0)
+                        if 'leader_price' in row_data:
+                             actual_val = row_data.get('leader_price', 0.0)
+                    elif field == '量比':
+                        pass # Requires extracting vol ratio from df_all if needed. Skip for now or default true.
+                    
+                    if op == '>':
+                        if not actual_val > target_val: return False
+                    elif op == '<':
+                        if not actual_val < target_val: return False
+                    elif op in ('>=', '=>'):
+                        if not actual_val >= target_val: return False
+                    elif op in ('<=', '=<'):
+                        if not actual_val <= target_val: return False
+                    elif op in ('=', '=='):
+                        if not abs(actual_val - target_val) < 0.01: return False
+                        
+                except ValueError:
+                    continue # Ignore invalid floats
+            else:
+                # Fallback to general text inclusion search (Code, Name, Hint, Role)
+                text_to_search = (
+                    str(row_data.get('code', '')) + 
+                    str(row_data.get('name', '')) + 
+                    str(row_data.get('hint', '')) + 
+                    str(row_data.get('pattern_hint', '')) + 
+                    str(row_data.get('leader_name', '')) +
+                    str(row_data.get('role', '')) +
+                    str(row_data.get('tags', ''))
+                )
+                if cond.lower() not in text_to_search.lower():
+                    return False
+                    
+        return True
+
+    # ------------------------------------------------------------------ table fill
+    def _populate_table(self, data: dict):
+        leader_code   = data.get('leader', '')
+        leader_name   = data.get('leader_name', leader_code)
+        leader_pct    = data.get('leader_pct', 0.0)
+        leader_price  = data.get('leader_price', 0.0)
+        leader_klines = data.get('leader_klines', [])
+        followers     = data.get('followers', [])
+
+        mini = _ascii_kline(leader_klines, width=44, last_close=data.get('leader_last_close', 0))
+        self.kline_lbl.setText(f"龙头分时: {mini}")
+        self.leader_lbl.setText(
+            f"🏆 {leader_name} [{leader_code}]  "
+            f"现价:{leader_price:.2f}  涨幅:{leader_pct:+.2f}%  "
+            f"K线:{len(leader_klines)}棒"
+        )
+
+        rows = [{
+            'code': leader_code, 
+            'name': leader_name,
+            'role': '🏆龙头',
+            'pct': leader_pct, 
+            'price': leader_price,
+            'pct_diff': data.get('leader_pct_diff', data.get('pct_diff', 0.0)),
+            'price_diff': data.get('leader_price_diff', 0.0),
+            'dff': data.get('leader_dff', 0.0),
+            'klines': leader_klines,
+            'last_close': data.get('leader_last_close', 0),
+            'high_day': data.get('leader_high_day', 0),
+            'low_day': data.get('leader_low_day', 0),
+            'last_high': data.get('leader_last_high', 0),
+            'last_low': data.get('leader_last_low', 0),
+            'hint': data.get('pattern_hint', '主力拉升'),
+            'untradable': data.get('is_untradable', False),
+            'is_counter': data.get('is_counter_trend', False)
+        }]
+        for f in data.get('followers', []):
+            rows.append({
+                'code': f['code'], 'name': f['name'],
+                'role': '📌跟随',
+                'pct': f['pct'], 'price': f['price'],
+                'pct_diff': f.get('pct_diff', 0.0),
+                'price_diff': f.get('price_diff', 0.0),
+                'dff': f.get('dff', 0.0),
+                'klines': self._follower_klines(f['code']),
+                'last_close': f.get('last_close', 0),
+                'high_day': f.get('high_day', 0),
+                'low_day': f.get('low_day', 0),
+                'last_high': f.get('last_high', 0),
+                'last_low': f.get('last_low', 0),
+                'hint': f.get('pattern_hint', '板块联动'),
+                'untradable': f.get('untradable', False), # Follower untradability not fully tracked yet but added for safety
+                'is_counter': False
+            })
+
+        # Filter based on active search
+        active_query = getattr(self, '_active_search_query', '')
+        if active_query:
+            filtered_rows = []
+            for r in rows:
+                if self._evaluate_search_condition(active_query, r):
+                    filtered_rows.append(r)
+            rows = filtered_rows
+
+        # 应用排序
+        col = self._sort_col
+        rev = not self._sort_asc
+        if col == 3:    # 现价
+            rows.sort(key=lambda r: r['price'], reverse=rev)
+        elif col == 4:  # 涨幅
+            rows.sort(key=lambda r: r['pct'], reverse=rev)
+        elif col == 5:  # 涨跌 (切片涨幅)
+            rows.sort(key=lambda r: r['pct_diff'], reverse=rev)
+        # 龙头始终置顶
+        # [FIX] 减少闪烁并保持选择状态
+        self.stock_table.setUpdatesEnabled(False)
+        self._is_populating = True
+        
+        # 记录当前选中的代码，以便恢复
+        if not self._last_selected_code:
+            curr_row = self.stock_table.currentRow()
+            if curr_row >= 0:
+                item = self.stock_table.item(curr_row, 0)
+                if item: self._last_selected_code = item.text()
+
+        self.stock_table.setRowCount(len(rows))
+        target_row = -1
+        for i, r in enumerate(rows):
+            it0 = self._set_item(i, 0, r['code'])
+            if it0:
+                # 存储该个股所属的板块名称，用于右键“定位板块”
+                it0.setData(Qt.ItemDataRole.UserRole + 1, data.get('sector', '未知'))
+                
+            self._set_item(i, 1, r['name'])
+
+            role_item = QTableWidgetItem(r['role'])
+            if '龙头' in r['role']:
+                role_item.setForeground(QColor("#FF3344"))
+                f2 = role_item.font(); f2.setBold(True); role_item.setFont(f2)
+            self.stock_table.setItem(i, 2, role_item)
+
+            self._set_item(i, 3, f"{r['price']:.2f}")
+
+            # 恢复丢失的涨幅列 (Column 4)
+            pct_item = QTableWidgetItem(f"{r['pct']:+.2f}%")
+            pct_item.setForeground(QColor("#FF4444") if r['pct'] > 0
+                                   else QColor("#44CC44"))
+            self.stock_table.setItem(i, 4, pct_item)
+            
+            # [NEW] 涨跌列 (Column 5) - 显示 [绝对额 (切片增量%)]
+            p_diff = r.get('price_diff', 0.0)
+            pct_slc = r.get('pct_diff', 0.0)
+            
+            # 格式：+0.15 (+0.5%)
+            diff_text = f"{p_diff:+.2f}"
+            
+            diff_item = NumericTableWidgetItem(diff_text)
+            if p_diff > 0.001 or pct_slc > 0.01:
+                diff_item.setForeground(QColor("#FF4444"))
+            elif p_diff < -0.001 or pct_slc < -0.01:
+                diff_item.setForeground(QColor("#44CC44"))
+            else:
+                diff_item.setForeground(QColor("#888888"))
+            diff_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.stock_table.setItem(i, 5, diff_item)
+
+            # [NEW] dff 列 (Column 6)
+            dff_val = r.get('dff', 0.0)
+            dff_item = NumericTableWidgetItem(f"{dff_val:+.2f}")
+            if dff_val > 0: dff_item.setForeground(QColor("#FFCC00")) # 金色显示活跃度
+            elif dff_val < 0: dff_item.setForeground(QColor("#00FFFF"))
+            self.stock_table.setItem(i, 6, dff_item)
+
+            # 更新分时走势列 (Column 7)，传递原始价格列表供 Delegate 绘制
+            k_prices = []
+            for k in r['klines']:
+                try:
+                    if isinstance(k, dict):
+                        k_prices.append(float(k.get('close', 0)))
+                    else:
+                        k_prices.append(float(getattr(k, 'close', 0)))
+                except (ValueError, TypeError, AttributeError):
+                    k_prices.append(0.0)
+            
+            # 更新分时走势列 (Column 7) - 存储全量 klines 用于详情窗绘制
+            k_item = QTableWidgetItem("")
+            k_item.setData(Qt.ItemDataRole.UserRole, {
+                'klines': r.get('klines', []),      # 核心：保留字典列表结构
+                'prices': k_prices,                # 兼容缩略图绘制逻辑
+                'last_close': r.get('last_close', 0),
+                'now_price': r.get('price', 0)
+            })
+            k_item.setFlags(k_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.stock_table.setItem(i, 7, k_item)
+
+            hint_str = r['hint']
+            if r['untradable']:
+                hint_str = "🚫一字板 " + hint_str
+            if r['is_counter']:
+                hint_str = "🔥逆势 " + hint_str
+                
+            hint_item = QTableWidgetItem(hint_str)
+            
+            # [Added] 增强颜色提示
+            if "今日主杀" in hint_str or "破均价线" in hint_str:
+                hint_item.setForeground(QColor("#FF1111")) # 亮红提示风险
+            elif "新高" in hint_str or "突破" in hint_str or "放量" in hint_str:
+                hint_item.setForeground(QColor("#FFCC00")) # 金黄色提示异动/突破
+            elif "支撑" in hint_str or "多头" in hint_str:
+                hint_item.setForeground(QColor("#FF99CC")) # 粉紫色提示持仓优势
+            elif r['untradable']:
+                hint_item.setForeground(QColor("#888888")) # 灰色显示不可交易
+            elif r['is_counter']:
+                hint_item.setForeground(QColor("#FFCC00"))
+                
+            self.stock_table.setItem(i, 8, hint_item)
+
+            # 匹配之前选中的行
+            if r['code'] == self._last_selected_code:
+                target_row = i
+
+        # 统一设置所有项为不可编辑 (除特定交互外)
+        for r_idx in range(self.stock_table.rowCount()):
+            for c_idx in range(self.stock_table.columnCount()):
+                it = self.stock_table.item(r_idx, c_idx)
+                if it:
+                    it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+
+        # 恢复选中状态
+        if target_row >= 0:
+            self.stock_table.setCurrentCell(target_row, 0)
+        
+        self._is_populating = False
+        self.stock_table.setUpdatesEnabled(True)
+
+    def _set_item(self, row, col, text):
+        it = QTableWidgetItem(str(text))
+        self.stock_table.setItem(row, col, it)
+        return it
+
+    # ── [NEW] Watchlist Support ──────────────────────────────────────
+    def _populate_watchlist(self):
+        """填充底部当日重点表"""
+        watchlist = self.detector.get_daily_watchlist()
+        
+        # [NEW] Filter based on active search
+        active_query = getattr(self, '_active_search_query', '')
+        if active_query:
+            filtered_wl = []
+            for w in watchlist:
+                # Map watchlist fields to expect format for _evaluate_search_condition
+                row_mock = {
+                    'code': w['code'],
+                    'name': w['name'],
+                    'pct': w.get('pct', 0.0),
+                    'sector': w.get('sector', ''),
+                    'reason': w.get('reason', '')
+                }
+                if self._evaluate_search_condition(active_query, row_mock):
+                    filtered_wl.append(w)
+            watchlist = filtered_wl
+        
+        # 记录当前选中代码以便恢复
+        selected_code = ""
+        curr_row = self.watchlist_table.currentRow()
+        if curr_row >= 0:
+            item = self.watchlist_table.item(curr_row, 0)
+            if item: selected_code = item.text()
+
+        self.watchlist_table.setRowCount(len(watchlist))
+        
+        # [NEW] Disable sorting while populating to prevent sort crashes
+        self.watchlist_table.setSortingEnabled(False)
+        target_row = -1
+        
+        for i, w in enumerate(watchlist):
+            # 1. 代码
+            self.watchlist_table.setItem(i, 0, QTableWidgetItem(w['code']))
+            # 2. 名称
+            self.watchlist_table.setItem(i, 1, QTableWidgetItem(w['name']))
+            # 3. 涨幅
+            p_val = w.get('pct', 0)
+            p_item = NumericTableWidgetItem(f"{p_val:+.2f}%")
+            p_item.setForeground(QColor("#FF4444") if p_val > 0 else QColor("#44CC44"))
+            self.watchlist_table.setItem(i, 2, p_item)
+            # 4. 核心板块
+            s_val = w.get('sector', '')
+            # 过滤掉市场标签
+            market_tags = ['科创板', '创业板', '主板', '中小板', '北证']
+            all_cats = s_val.split(';')
+            cats = [c for c in all_cats if c not in market_tags]
+            sector_short = cats[0] if cats else (all_cats[0] if all_cats else 'N/A')
+            self.watchlist_table.setItem(i, 3, QTableWidgetItem(sector_short))
+            # 5. 触发时间
+            self.watchlist_table.setItem(i, 4, QTableWidgetItem(w.get('time_str', '--:--:--')))
+            # 6. 状态/原因
+            reason = w.get('reason', '')
+            r_item = QTableWidgetItem(reason)
+            if '涨停' in reason:
+                r_item.setForeground(QColor("#FF1493"))
+            self.watchlist_table.setItem(i, 5, r_item)
+
+            if w['code'] == selected_code:
+                target_row = i
+
+        # 设置不可编辑
+        for r_idx in range(self.watchlist_table.rowCount()):
+            for c_idx in range(self.watchlist_table.columnCount()):
+                it = self.watchlist_table.item(r_idx, c_idx)
+                if it: it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+
+        if target_row >= 0:
+            # 仅当当前没有选中行，或者选中行变动时，才恢复选中
+            # 避免实时刷新时反复 setCurrentCell 导致滚动跳动
+            if self.watchlist_table.currentRow() != target_row:
+                self.watchlist_table.blockSignals(True)
+                self.watchlist_table.setCurrentCell(target_row, 0)
+                self.watchlist_table.blockSignals(False)
+                
+        # [NEW] Re-enable sorting
+        self.watchlist_table.setSortingEnabled(True)
+        # [NEW] Update Watchlist title stats
+        # [NEW] Update Watchlist title stats (History indicator integrated)
+        hist_suffix = ""
+        if self._is_history_mode:
+            try:
+                # 显示完整日期时间
+                f_dt = datetime.fromtimestamp(self.detector.baseline_time).strftime('%Y-%m-%d %H:%M:%S')
+                hist_suffix = f" | 🎬 [历史复盘: {f_dt}]"
+            except:
+                hist_suffix = " | 🎬 [历史复盘]"
+                
+        self.watchlist_group.setTitle(f"📋 当日重点表 (共 {len(watchlist)} 只, 涨停/溢出个股){hist_suffix}")
+
+    def _on_watchlist_clicked(self, row, col):
+        """重点表联动"""
+        item = self.watchlist_table.item(row, 0)
+        if item:
+            code = item.text()
+            self._link_code(code, focus_widget=self.watchlist_table)
+
+    def _on_watchlist_dblclick(self, row, col):
+        """重点表双击：对应列执行不同动作"""
+        code_item = self.watchlist_table.item(row, 0)
+        name_item = self.watchlist_table.item(row, 1)
+        if not code_item: return
+        code, name = code_item.text(), (name_item.text() if name_item else "")
+
+        # [NEW] 1. 复制功能：代码(0)复制代码, 名称(1)复制名称, 核心板块(3)复制板块
+        if col == 0:
+            self._copy_to_clipboard(code)
+            return
+        elif col == 1:
+            self._copy_to_clipboard(name)
+            return
+        elif col == 3:
+            sect_item = self.watchlist_table.item(row, 3)
+            if sect_item: self._copy_to_clipboard(sect_item.text().strip())
+            return
+
+        # 2. 如果是代码/名称列，弹出详细走势图 (联动)
+        if col <= 1:
+            klines = self._follower_klines(code)
+            meta = {'sector': self.watchlist_table.item(row, 3).text() if self.watchlist_table.item(row, 3) else 'N/A'}
+            dlg = DetailedChartDialog(code, name, klines, meta, parent=self)
+            dlg.exec()
+            
+            if hasattr(self, 'status_lbl'):
+                sess = self._session_str()
+                self.status_lbl.setText(f"[{sess}] 📊 已打开个股详情: {name} ({code})")
+
+    def _on_watchlist_context_menu(self, pos):
+        """重点表右键点击：联动到活跃板块"""
+        item = self.watchlist_table.itemAt(pos)
+        if not item: return
+        
+        row = item.row()
+        col = item.column()
+        
+        # 仅在点击核心板块列(3)时触发联动
+        if col == 3:
+            sector_name = item.text().strip()
+            if not sector_name: return
+            
+            # 自动联动到活跃板块列表
+            target_sector = None
+            # 兼容多板块字符串
+            parts = [p.strip() for p in sector_name.split(';') if p.strip()]
+            
+            # 遍历左侧列表项寻找匹配
+            found = False
+            for i in range(self.sector_table.rowCount()):
+                list_item = self.sector_table.item(i, 0)
+                sn = list_item.data(Qt.ItemDataRole.UserRole)
+                if sn in parts or any(p in sn for p in parts) or sn == sector_name:
+                    self.sector_table.setCurrentCell(i, 0)
+                    # 联动后焦点保留在重点表
+                    self.watchlist_table.setFocus()
+                    found = True
+                    target_sector = sn
+                    break
+            
+            # 状态栏提示结果
+            if hasattr(self, 'status_lbl'):
+                sess = self._session_str()
+                if found:
+                    self.status_lbl.setText(f"[{sess}] 🔗 已联动活跃板块: {target_sector}")
+                else:
+                    self.status_lbl.setText(f"[{sess}] ❌ 未在活跃板块中匹配到: {sector_name}")
+
+    def _on_watchlist_cell_changed(self, row, col, old_row, old_col):
+        """重点表键盘光标联动"""
+        if self._is_populating or row < 0 or row == old_row:
+            return
+        if not self.watchlist_table.hasFocus():
+            return
+        item = self.watchlist_table.item(row, 0)
+        if item:
+            code = item.text()
+            # 键盘切换时延迟触发联动，防止快速连续按键卡顿
+            from PyQt6.QtCore import QTimer
+            QTimer.singleShot(50, lambda: self._link_code(code, focus_widget=self.watchlist_table))
+
+    def _follower_klines(self, code: str) -> List[dict]:
+        with self.detector._lock:
+            ts = self.detector._tick_series.get(code)
+            # 延长样本长度到 35，以便 Sparkline 能看到更长趋势
+            return list(ts.klines)[-35:] if ts else []
+
+    def _render_kline_sparkline(self, klines: List[dict]) -> str:
+        """简单的文本趋势图渲染 (增强版：支持更长趋势和相对均价指示)"""
+        if not klines: return "───"
+        try:
+            # 提取收盘价
+            prices = [float(k['close']) for k in klines]
+            if len(prices) < 2: return "───"
+            
+            # 缩放窗口：增加到 30 个采样点，让趋势更绵长
+            subset = prices[-30:] 
+            p_min, p_max = min(subset), max(subset)
+            p_avg = sum(subset) / len(subset)
+            rng = p_max - p_min
+            
+            # 基础文本符号
+            chars = " ▂▃▄▅▆▇█"
+            
+            res = []
+            for p in subset:
+                if rng == 0:
+                    res.append("─")
+                else:
+                    idx = int((p - p_min) / rng * (len(chars) - 1))
+                    res.append(chars[idx])
+            
+            # 计算总趋势点缀
+            # 📈/📉 代表末尾对比开头的方向
+            # 🟢/🔴 代表当前价格对比这段时间均价的位置 (强势度)
+            trend_icon = "📈" if subset[-1] >= subset[0] else "📉"
+            power_dot  = "●" if subset[-1] >= p_avg else "○" 
+            
+            return f"{power_dot}{trend_icon} " + "".join(res)
+        except Exception as e:
+            logger.debug(f"sparkline error: {e}")
+            return "───"
+
+    # ------------------------------------------------------------------ sort
+    def _on_header_clicked(self, col: int):
+        if self._sort_col == col:
+            self._sort_asc = not self._sort_asc
+        else:
+            self._sort_col = col
+            self._sort_asc = False
+        # 刷新当前板块
+        curr_row = self.sector_table.currentRow()
+        if curr_row >= 0:
+            self._on_sector_table_selection_changed()
+        # [NEW] 排序后自动滚动到顶部
+        self.stock_table.scrollToTop()
+    # ------------------------------------------------------------------ linkage
+    def _on_stock_double_clicked(self, row, col):
+        code_item = self.stock_table.item(row, 0)
+        name_item = self.stock_table.item(row, 1)
+        if not code_item: return
+        code = code_item.text()
+        name = name_item.text() if name_item else code
+
+        # 复制功能：代码列(0)复制代码，名称列(1)复制名称
+        if col == 0:
+            self._copy_to_clipboard(code)
+            return
+        elif col == 1:
+            self._copy_to_clipboard(name)
+            return
+
+        # 双击功能只在分时走势 (Column 7) 上有效
+        if col != 7:
+            return
+
+        # 💡 [ENHANCEMENT] 尝试从 realtime_service 获取全量 K 线 (n=240, 约一整天)
+        klines = []
+        meta = {
+            'last_close': 0, 'high_day': 0, 'low_day': 0,
+            'last_high': 0, 'last_low': 0,
+            'emotion': 50.0, 'popularity': 'N/A', 'theme': 'N/A'
+        }
+        
+        if self.detector.realtime_service:
+            rs = self.detector.realtime_service
+            # 获取全量 K 线
+            klines = rs.get_minute_klines(code, n=240)
+            # 获取情绪分
+            meta['emotion'] = rs.get_emotion_score(code)
+            # 获取 55188 题材/人气等元数据
+            ext = rs.get_55188_data(code)
+            if ext:
+                meta['popularity'] = ext.get('rank', 'N/A')
+                meta['theme'] = ext.get('theme_name', ext.get('concept', 'N/A'))
+
+        # 获取该行对应的基础价格元数据 (对应 _populate_table 中的 k_item 所在列 7)
+        k_item = self.stock_table.item(row, 7)
+        if k_item:
+            pdata = k_item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(pdata, dict):
+                # [FIX] 优先从表格缓存获取 K 线 (支持历史快照)
+                if not klines:
+                    klines = pdata.get('klines', [])
+                
+                meta['last_close'] = pdata.get('last_close', 0)
+                # 记录当前现价，以便在没有 K 线时补全
+                meta['now_price'] = pdata.get('prices')[-1] if pdata.get('prices') else 0
+        
+        with self.detector._lock:
+            ts = self.detector._tick_series.get(code)
+            if ts:
+                # [FIX] 如果依然没 K 线，尝试从 detector 内存获取
+                if not klines:
+                    klines = list(ts.klines)
+                
+                meta['high_day'] = ts.high_day
+                meta['low_day'] = ts.low_day
+                meta['last_high'] = ts.last_high
+                meta['last_low'] = ts.last_low
+                if meta['last_close'] == 0:
+                    meta['last_close'] = ts.last_close
+
+        dlg = DetailedChartDialog(code, name, klines, meta, self)
+        dlg.exec()
+
+    def on_stock_clicked(self, row, col, force_link=False):
+        # 仅当点击 code(0) 或 name(1) 列时才联动，除非是 force_link (如键盘触发)
+        if not force_link and col > 1: return
+
+        code_item = self.stock_table.item(row, 0)
+        if code_item:
+            code = code_item.text()
+            self._link_code(code, focus_widget=self.stock_table)
+
+    def _link_code(self, code: str, focus_widget=None):
+        """将股票代码同步联动到主界面或外挂工具"""
+        host = self.main_window
+        if not host: return
+        
+        try:
+            # 1. 尝试联动主界面的 scroll 信号
+            if hasattr(host, 'scroll_to_code_signal'):
+                host.scroll_to_code_signal.emit(code)
+            
+            # 2. 尝试直接调用 tree_scroll_to_code (常见于 Qt 版)
+            if hasattr(host, 'tree_scroll_to_code'):
+                from PyQt6.QtCore import QTimer
+                QTimer.singleShot(0, lambda: host.tree_scroll_to_code(code, vis=True))
+    
+            # 3. 如果主界面有 sender 对象，通过它发送 (兼容旧版)
+            if hasattr(host, 'sender') and host.sender:
+                host.sender.send(code)
+        
+            # 4. [FIX] 根据来源恢复焦点，点击哪里光标留在哪里
+            if focus_widget and focus_widget.isVisible():
+                focus_widget.setFocus()
+            elif not focus_widget and self.stock_table.isVisible():
+                # 默认回退到个股表
+                self.stock_table.setFocus()
+            
+            # 更新状态记录
+            self._last_selected_code = code
+            logger.debug(f"[SectorPanel] Linked code: {code}")
+                 
+        except Exception as e:
+            logger.error(f"Error linking code {code}: {e}")
+
+    def on_stock_cell_changed(self, row, col, old_row, old_col):
+        """键盘上下键切换行时触发联动"""
+        if self._is_populating:
+            return
+        if row < 0 or row == old_row:
+            return
+            
+        # 只有在表格有焦点时，才是用户主动通过键盘切换的
+        if not self.stock_table.hasFocus():
+            return
+            
+        # 记录当前选中的代码
+        item = self.stock_table.item(row, 0)
+        if item:
+            self._last_selected_code = item.text()
+
+        # 联动逻辑同点击，强制触发联动
+        from PyQt6.QtCore import QTimer
+        QTimer.singleShot(50, lambda: self.on_stock_clicked(row, col, force_link=True))
+
+    def _show_context_menu(self, pos):
+        item = self.stock_table.itemAt(pos)
+        if not item:
+            return
+        row = item.row()
+        code = (self.stock_table.item(row, 0) or QTableWidgetItem()).text()
+        name = (self.stock_table.item(row, 1) or QTableWidgetItem()).text()
+        if not code:
+            return
+
+        menu = QMenu(self)
+        menu.addAction(f"🔗 联动 [{code}] {name}",
+                       lambda: self.on_stock_clicked(row, 0))
+        menu.addAction(f"📈 主窗口定位",
+                       lambda: self.on_stock_clicked(row, 0))
+        
+        # [NEW] 定位所属板块
+        sector_name = (self.stock_table.item(row, 0) or QTableWidgetItem()).data(Qt.ItemDataRole.UserRole + 1)
+        if sector_name:
+            menu.addAction(f"📂 定位所属板块: {sector_name}", lambda: self._locate_sector(sector_name))
+            
+        menu.addSeparator()
+        menu.addAction("📋 复制代码", lambda: self._copy_to_clipboard(code))
+        menu.addAction("📋 复制名称", lambda: self._copy_to_clipboard(name))
+        menu.exec(self.stock_table.mapToGlobal(pos))
+
+    def _add_to_hotlist(self, code: str, name: str):
+        mw = self.main_window
+        if mw and hasattr(mw, 'tk_dispatch_queue'):
+            try:
+                mw.tk_dispatch_queue.put_nowait(
+                    (lambda c=code: mw.original_push_logic(c, select_win=True))
+                    if hasattr(mw, 'original_push_logic') else (lambda: None)
+                )
+                return
+            except Exception as e:
+                logger.warning(f"[linkage] tk_dispatch_queue fail: {e}")
+        # if hasattr(mw, 'original_push_logic'):
+        #     mw.original_push_logic(code, select_win=False)
+        elif hasattr(mw, 'current_code') and hasattr(mw, '_add_to_hotlist'):
+            old = mw.current_code
+            mw.current_code = code
+            mw._add_to_hotlist()
+            mw.current_code = old
+
+    def _copy_to_clipboard(self, code: str):
+        from PyQt6.QtWidgets import QApplication
+        QApplication.clipboard().setText(code)
+
+    # ------------------------------------------------------------------ strategy
+    def _on_threshold_changed(self, val):
+        """同步强度门槛到 detector 并刷新列表"""
+        self.detector.sector_score_threshold = float(val)
+        # 板块分改变，通常也意味着观测锚点的重新审视 (可选：不一定要重置锚点)
+        self._refresh_sector_list()
+
+    def _adjust_interval(self, delta_m: int):
+        """调节对比时长 (分钟)"""
+        curr_m = int(self.detector.comparison_interval / 60)
+        new_m = max(1, curr_m + delta_m)
+        self.detector.comparison_interval = new_m * 60
+        self.lbl_interval.setText(f"{new_m}m")
+        # 调节时间意味着对比基准变了，重置所有锚点 (包括个股价格瞄点)
+        self.detector.reset_observation_anchors()
+        self.manual_refresh()
+
+
+    def _on_strategy_changed(self):
+        s = self.detector.strategies
+        s['new_high']['enabled']       = self.cb_new_high.isChecked()
+        s['ma_rebound']['enabled']     = self.cb_ma_rebound.isChecked()
+        s['surge_vol']['enabled']      = self.cb_surge_vol.isChecked()
+        s['consecutive_up']['enabled'] = self.cb_consec.isChecked()
+        s['surge_vol']['min_ratio']    = self.spin_vol_ratio.value()
+        s['pct_change']['min']         = self.spin_pct_min.value()
+        s['pct_change']['max']         = self.spin_pct_max.value()
+        
+        # [NEW] Real-time Thresholds
+        if hasattr(self, 'spin_score_threshold'):
+            self.detector.score_threshold = self.spin_score_threshold.value()
+        if hasattr(self, 'spin_sector_min_score'):
+            self.detector.sector_min_score = self.spin_sector_min_score.value()
+        if hasattr(self, 'spin_sector_score_threshold'):
+            self.detector.sector_score_threshold = self.spin_sector_score_threshold.value()
+        
+        # [NEW] Extended Strategy Params
+        s['amplitude']['min'] = self.spin_amplitude_min.value()
+        s['consecutive_up']['bars'] = int(self.spin_consec_bars.value())
+        
+        # [NEW] Log state
+        if hasattr(self, 'cb_log'):
+            self.detector.enable_log = self.cb_log.isChecked()
+            
+        # [FIX] 防抖3秒后再统一刷新，避免连续加减卡顿
+        if not hasattr(self, '_strategy_debounce_timer'):
+            self._strategy_debounce_timer = QTimer(self)
+            self._strategy_debounce_timer.setSingleShot(True)
+            self._strategy_debounce_timer.timeout.connect(self._apply_strategy_and_refresh)
+        
+        # 重新启动计时器 (3000ms延时)
+        self._strategy_debounce_timer.start(3000)
+
+    def _apply_strategy_and_refresh(self):
+        self.manual_refresh()
+        if self.sector_table.currentRow() >= 0:
+             self._on_sector_table_selection_changed()
+
+    # ------------------------------------------------------------------ window state
+    def _restore_geometry(self):
+        """[NEW] 从 window_config.json 恢复 UI 布局 (弃用注册表)避色 HKEY_CURRENT_USER 污染"""
+        try:
+            if not os.path.exists(WINDOW_CONFIG_FILE):
+                return
+            
+            with open(WINDOW_CONFIG_FILE, 'r', encoding='utf-8') as f:
+                config = json.load(f)
+            
+            p_data = config.get(SETTINGS_SECTION, {})
+            if not isinstance(p_data, dict) or not p_data:
+                return
+
+            # Helper: Hex string -> QByteArray
+            def to_qba(hex_str: Any) -> Optional[QByteArray]:
+                if not isinstance(hex_str, str) or not hex_str:
+                    return None
+                return QByteArray.fromHex(hex_str.encode('ascii'))
+
+            # 恢复窗口几何形状
+            geom_hex = p_data.get("geometry")
+            q_geom = to_qba(geom_hex)
+            if q_geom:
+                self.restoreGeometry(q_geom)
+            
+            # 恢复分割条状态
+            if hasattr(self, 'splitter') and self.splitter:
+                s_state_hex = p_data.get("splitter_state")
+                q_s_state = to_qba(s_state_hex)
+                if q_s_state:
+                    self.splitter.restoreState(q_s_state)
+            
+            if hasattr(self, 'v_splitter') and self.v_splitter:
+                vs_state_hex = p_data.get("v_splitter_state")
+                q_vs_state = to_qba(vs_state_hex)
+                if q_vs_state:
+                    self.v_splitter.restoreState(q_vs_state)
+            
+            # [NEW] 恢复业务参数
+            try:
+                if "score_threshold" in p_data:
+                    self.spin_score_threshold.setValue(p_data["score_threshold"])
+                if "pct_min" in p_data:
+                    self.spin_pct_min.setValue(p_data["pct_min"])
+                if "pct_max" in p_data:
+                    self.spin_pct_max.setValue(p_data["pct_max"])
+                if "vol_ratio" in p_data:
+                    self.spin_vol_ratio.setValue(p_data["vol_ratio"])
+                if "comparison_interval_min" in p_data:
+                    ival = p_data["comparison_interval_min"]
+                    self.detector.comparison_interval = ival * 60
+                    self.lbl_interval.setText(f"{ival}m")
+                
+                # 恢复勾选状态
+                strat_data = p_data.get("strategies", {})
+                if strat_data:
+                    self.cb_new_high.setChecked(strat_data.get('new_high', True))
+                    self.cb_ma_rebound.setChecked(strat_data.get('ma_rebound', True))
+                    self.cb_surge_vol.setChecked(strat_data.get('surge_vol', True))
+                    self.cb_consec.setChecked(strat_data.get('consecutive_up', True))
+                
+                if "cb_log" in p_data:
+                    self.cb_log.setChecked(p_data["cb_log"])
+
+                # [NEW] 补充缺失的持久化参数
+                if "sector_min_score" in p_data:
+                    self.spin_sector_min_score.setValue(p_data["sector_min_score"])
+                if "amplitude_min" in p_data:
+                    self.spin_amplitude_min.setValue(p_data["amplitude_min"])
+                if "consec_bars" in p_data:
+                    self.spin_consec_bars.setValue(p_data["consec_bars"])
+                if "sector_score_threshold" in p_data:
+                    # 优先使用 spin_sector_score_threshold
+                    self.spin_sector_score_threshold.setValue(p_data["sector_score_threshold"])
+
+                # 同步到 detector
+                self._on_strategy_changed()
+            except Exception as e:
+                logger.warning(f"Error restoring business settings: {e}")
+                
+            logger.info(f"♻️ [UI] 布局已从 {os.path.basename(WINDOW_CONFIG_FILE)} 恢复")
+        except Exception as e:
+            logger.warning(f"⚠️ [UI] 恢复布局失败: {e}")
+
+    def _save_geometry(self):
+        """[NEW] 将 UI 布局保存至 window_config.json (弃用注册表)"""
+        try:
+            config: dict[str, Any] = {}
+            if os.path.exists(WINDOW_CONFIG_FILE):
+                try:
+                    with open(WINDOW_CONFIG_FILE, 'r', encoding='utf-8') as f:
+                        data = json.load(f)
+                        if isinstance(data, dict):
+                            config = data
+                except Exception:
+                    pass
+            
+            # Helper: QByteArray -> Hex string
+            def to_hex(qba: QByteArray) -> str:
+                # QByteArray.toHex() returns another QByteArray in PyQt6.
+                # Convert to bytes then decode.
+                return bytes(qba.toHex().data()).decode('ascii')
+
+            p_data = config.get(SETTINGS_SECTION, {})
+            if not isinstance(p_data, dict):
+                p_data = {}
+                
+            p_data["geometry"] = to_hex(self.saveGeometry())
+            p_data["splitter_state"] = to_hex(self.splitter.saveState())
+            p_data["v_splitter_state"] = to_hex(self.v_splitter.saveState())
+            
+            # [NEW] 持久化所有过滤设置
+            p_data["score_threshold"] = self.spin_score_threshold.value()
+            p_data["sector_score_threshold"] = self.spin_sector_score_threshold.value()
+            p_data["sector_min_score"] = self.spin_sector_min_score.value()
+            p_data["amplitude_min"] = self.spin_amplitude_min.value()
+            p_data["consec_bars"] = self.spin_consec_bars.value()
+            
+            p_data["pct_min"] = self.spin_pct_min.value()
+            p_data["pct_max"] = self.spin_pct_max.value()
+            p_data["vol_ratio"] = self.spin_vol_ratio.value()
+            p_data["comparison_interval_min"] = int(self.detector.comparison_interval / 60)
+            
+            # 策略勾选状态
+            p_data["strategies"] = {
+                k: v.get('enabled', False) for k, v in self.detector.strategies.items()
+            }
+            p_data["cb_log"] = self.cb_log.isChecked()
+            
+            p_data["last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+            config[SETTINGS_SECTION] = p_data
+            
+            with open(WINDOW_CONFIG_FILE, 'w', encoding='utf-8') as f:
+                json.dump(config, f, ensure_ascii=False, indent=2)
+            
+            logger.info(f"💾 [UI] 布局已同步至 {os.path.basename(WINDOW_CONFIG_FILE)}")
+        except Exception as e:
+            logger.error(f"❌ [UI] 保存布局失败: {e}")
+
+    def _on_history_load_clicked(self):
+        """弹出文件选择框加载历史快照"""
+        snapshots_dir = os.path.join(cct.get_base_path(), "snapshots")
+        if not os.path.exists(snapshots_dir):
+            os.makedirs(snapshots_dir, exist_ok=True)
+            
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "选择历史竞价快照", snapshots_dir, "Snapshot Files (*.json.gz)"
+        )
+        
+        if file_path:
+            if self.detector.load_from_snapshot(file_path):
+                self._is_history_mode = True
+                # 从文件名尝试提取日期 bidding_20260312.json.gz
+                match = re.search(r'bidding_(\d+)', os.path.basename(file_path))
+                self._history_date = match.group(1) if match else "Unknown"
+                
+                # 更新 UI 状态
+                self.btn_live.setVisible(True)
+                self.btn_history.setStyleSheet("background-color: #4a3a2a; color: #ff9900;")
+                self.btn_refresh.setEnabled(False) # 历史模式下不能“刷新”实时数据
+                
+                # 触发一次 UI 刷新
+                self._refresh_sector_list()
+                self._populate_watchlist()
+                
+                if hasattr(self, 'status_lbl'):
+                    self.status_lbl.setText(f"🎬 [历史复盘] 📅 {self._history_date} | 数据已加载")
+                    self.status_lbl.setStyleSheet("color: #ff9900; font-weight: bold;")
+                    
+                # 触发重点表标题刷新
+                self._populate_watchlist()
+            else:
+                QMessageBox.warning(self, "加载失败", "无法读取该快照文件，可能已损坏或格式不正确。")
+
+    def _on_back_to_live_clicked(self):
+        """切回实时模式"""
+        self._is_history_mode = False
+        self.btn_live.setVisible(False)
+        self.btn_history.setStyleSheet("")
+        self.btn_refresh.setEnabled(True)
+        
+        # 恢复锚点并尝试冷启一次数据
+        self.detector.reset_observation_anchors()
+        self.manual_refresh()
+        
+        if hasattr(self, 'status_lbl'):
+            self.status_lbl.setText("📡 已切回实时监控模式")
+            self.status_lbl.setStyleSheet("color: #00ff88; font-weight: bold;")
+            
+        # 触发重点表标题刷新
+        self._populate_watchlist()
+
+    def _locate_sector(self, sector_name: str):
+        """在左侧板块表中找到并滚动到指定的板块"""
+        if not sector_name: return
+        for i in range(self.sector_table.rowCount()):
+            item = self.sector_table.item(i, 0)
+            if item and item.data(Qt.ItemDataRole.UserRole) == sector_name:
+                self.sector_table.selectRow(i)
+                self.sector_table.scrollToItem(item, QTableWidget.ScrollHint.PositionAtCenter)
+                # 触发联动刷新右侧表
+                self._on_sector_table_selection_changed()
+                break
+
+    # ------------------------------------------------------------------ misc
+    @staticmethod
+    def _session_str() -> str:
+        n = datetime.now()
+        hm = n.hour * 100 + n.minute
+        if 915 <= hm <= 945:
+            return "集合竞价"
+        if 1430 <= hm <= 1500:
+            return "尾盘异动"
+        return "盘中监控"
+
+    def _on_rearrange_clicked(self):
+        """Trigger global window tiling."""
+        try:
+            try:
+                from .qt_window_utils import tile_all_windows
+            except (ImportError, ValueError):
+                from qt_window_utils import tile_all_windows
+            tile_all_windows()
+        except Exception as e:
+            logger.error(f"Rearrange error: {e}")
+
+
+    # ── [NEW] Context Menu Handlers ──────────────────────────────
+    def _on_sector_context_menu(self, pos):
+        """板块列表右键菜单"""
+        item = self.sector_table.itemAt(pos)
+        if item is None:
+            return
+            
+        row = self.sector_table.row(item)
+        sector_name = self.sector_table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+        
+        menu = QMenu(self)
+        menu.setStyleSheet("QMenu { background-color: #2a2a3e; color: #aad4ff; border: 1px solid #4a4a6e; } QMenu::item:selected { background-color: #3e3e5e; }")
+        
+        act_reconstruct = menu.addAction("🛠️ 手工重建跟随股 (针对旧快照)")
+        act_reconstruct.triggered.connect(lambda: self._handle_reconstruct_followers(sector_name))
+        
+        menu.exec(self.sector_table.viewport().mapToGlobal(pos))
+        
+    def _handle_reconstruct_followers(self, sector_name):
+        """调用 detector 重建跟随股并刷新 UI"""
+        self.detector.reconstruct_followers(sector_name)
+        # 刷新板块列表（内部会重新填充）
+        self._refresh_sector_list()
+        
+        if hasattr(self, 'status_lbl'):
+            self.status_lbl.setText(f"✅ 板块 [{sector_name}] 跟随股已智能找回")
+            self.status_lbl.setStyleSheet("color: #00ff88; font-weight: bold;")
+
+
+if __name__ == "__main__":
+    import sys
+    from PyQt6.QtWidgets import QApplication
+
+    # 配置基础日志
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+    # 简单的 MockMainWindow 以满足初始化需求
+    class MockMainWindow:
+        def __init__(self):
+            self.realtime_service = None
+
+    app = QApplication(sys.argv)
+    
+    # 尝试设置美观的暗色风格 (如果系统支持)
+    app.setStyle('Fusion')
+    
+    mock_win = MockMainWindow()
+    window = SectorBiddingPanel(main_window=mock_win)
+    window.show()
+    
+    sys.exit(app.exec())
